@@ -93,6 +93,8 @@ object Tools {
             mediaControl, setVolume, navigateTo, playMusic, bluetoothControl, quickToggle,
             currentTime, recentNotifications, clipboard, getLocation, weather,
             readSmsCode, getScreenContent, uiObserve, uiAct, getLogcat, appStateControl,
+            appComponents, appIntentFilters, intentResolve, appPermissions, appApkPath,
+            toolList, toolAdd, toolTest, toolRemove,
             saveMemory
         )
     }
@@ -189,7 +191,11 @@ object Tools {
     }
 
     /** 获取所有生效的内置工具和 MCP 工具 */
-    fun allSpecs(csv: String, mcpServers: List<McpServerConfig>): List<Spec> {
+    fun allSpecs(
+        csv: String,
+        mcpServers: List<McpServerConfig>,
+        ctx: Context? = null,
+    ): List<Spec> {
         val builtIn = enabled(csv)
         val mcpSpecs = mutableListOf<Spec>()
         for (server in mcpServers) {
@@ -199,11 +205,37 @@ object Tools {
                 mcpSpecs.add(mcpToolToSpec(tool, server))
             }
         }
-        return builtIn + mcpSpecs
+        return builtIn + mcpSpecs + customSpecs(ctx)
     }
 
-    fun findSpec(name: String, mcpServers: List<McpServerConfig> = emptyList()): Spec? {
+    /**
+     * 读自定义工具包并转成 Spec。
+     *
+     * 每次都重新读 —— 模型刚 tool_add 完的工具，**下一轮就该能用**，
+     * 缓存住反而会出现「加了但不生效」的怪现象。读一次是 SharedPreferences，
+     * 开销可以忽略。
+     */
+    private fun customSpecs(ctx: Context?): List<Spec> {
+        if (ctx == null) return emptyList()
+        return runCatching {
+            val pack = io.mo.xiaoaiplug.toolpack.ToolPackStore.load(ctx) ?: return emptyList()
+            io.mo.xiaoaiplug.toolpack.CustomToolFactory.toSpecs(pack)
+        }.getOrElse {
+            Log.w(TAG, "加载自定义工具失败: ${it.message}")
+            emptyList()
+        }
+    }
+
+    fun findSpec(
+        name: String,
+        mcpServers: List<McpServerConfig> = emptyList(),
+        ctx: Context? = null,
+    ): Spec? {
         byName[name]?.let { return it }
+        // 自定义工具：名字带 custom_ 前缀，直接查包
+        if (name.startsWith(io.mo.xiaoaiplug.toolpack.CustomToolFactory.PREFIX)) {
+            customSpecs(ctx).firstOrNull { it.name == name }?.let { return it }
+        }
         for (server in mcpServers) {
             if (!server.enabled) continue
             val tools = McpClient.getToolsCached(server)
@@ -328,7 +360,7 @@ object Tools {
         shellPolicy: ShellPolicy = ShellPolicy.FULL,
         mcpServers: List<McpServerConfig> = emptyList()
     ): String {
-        val spec = findSpec(name, mcpServers)
+        val spec = findSpec(name, mcpServers, ctx)
             ?: return "error: unknown tool \"$name\""
         // run_shell 单独过一道策略闸(它是唯一接受任意命令串的工具)。这道闸在 allowMutating
         // 之前:毁灭性命令即使在接管轮、即使策略全开,也一律硬拦。
@@ -2400,6 +2432,503 @@ object Tools {
      * (见上面那段事故注释)。写一条记忆不碰设备,而且用户提到自己信息的那句话
      * 常常正好是小爱自己接管的轮次 —— 标成 mutating 的话恰恰在最该记的时候记不下来。
      */
+    // ================================================================
+    // 自定义工具包管理 —— 让模型自己扩展工具集
+    //
+    // 闭环：app_intent_filters 查清目标 App 支持什么 → tool_add 写工具
+    //       → tool_test 干跑看渲染结果 → 直接调用。
+    // 不需要重新编译 APK，也不需要重启。
+    // ================================================================
+
+    private val toolList = Spec(
+        name = "tool_list",
+        description = "列出所有自定义工具（不含内置工具）",
+        modelHint = "想知道当前有哪些自定义工具、它们怎么定义时用。",
+        params = emptyList(),
+        handler = { _, ctx ->
+            if (ctx == null) return@Spec "error: no context"
+            val pack = io.mo.xiaoaiplug.toolpack.ToolPackStore.load(ctx)
+                ?: return@Spec "还没有任何自定义工具。用 tool_add 添加第一个。"
+            if (pack.tools.isEmpty()) return@Spec "工具包是空的"
+
+            buildString {
+                append("工具包「").append(pack.packName).append("」共 ")
+                append(pack.tools.size).append(" 个工具:\n\n")
+                for (t in pack.tools) {
+                    append("· custom_").append(t.name)
+                    if (t.mutating) append(" [会改变设备状态]")
+                    append('\n')
+                    append("    ").append(t.description).append('\n')
+                    if (t.params.isNotEmpty()) {
+                        append("    参数: ")
+                        append(t.params.joinToString(", ") {
+                            it.name + ":" + it.type + (if (it.required) "*" else "")
+                        })
+                        append('\n')
+                    }
+                }
+            }
+        }
+    )
+
+    private val toolAdd = Spec(
+        name = "tool_add",
+        description = "新增或更新一个自定义工具",
+        modelHint = "要加新工具时用。传完整 JSON（见 TOOLPACK-SPEC.md）。" +
+                "写完一定要用 tool_test 干跑验证，确认渲染结果对再实际调用。" +
+                "工具名不能和内置工具重名，会自动加 custom_ 前缀。",
+        params = listOf(
+            Param("json", "string", "工具定义 JSON，可以是单个工具对象或 {\"tools\":[...]} 包", required = true)
+        ),
+        mutating = true,
+        handler = { args, ctx ->
+            if (ctx == null) return@Spec "error: no context"
+            val raw = args.optString("json", "").trim()
+            if (raw.isEmpty()) return@Spec "error: 缺少 json"
+
+            // 支持两种输入：单个工具对象，或完整工具包
+            val packJson = if (raw.contains("\"tools\"")) raw
+            else "{\"schemaVersion\":1,\"packName\":\"自定义\",\"tools\":[$raw]}"
+
+            val pack = runCatching { io.mo.xiaoaiplug.toolpack.ToolPackParser.parse(packJson) }
+                .getOrElse { return@Spec "error: ${it.message}" }
+
+            // 校验：重名 / 占位符 / 危险命令
+            val builtin = ALL.map { it.name }.toSet()
+            val existing = io.mo.xiaoaiplug.toolpack.ToolPackStore.load(ctx)
+                ?.tools?.map { it.name }?.toSet() ?: emptySet()
+            val v = io.mo.xiaoaiplug.toolpack.ToolPackValidator.validate(pack, builtin, existing)
+            if (!v.ok) return@Spec v.render()
+
+            // 一次性合并后写盘：避免每个工具都读一遍 SharedPreferences
+            val cur = io.mo.xiaoaiplug.toolpack.ToolPackStore.load(ctx)
+                ?: io.mo.xiaoaiplug.toolpack.ToolPack(packName = "自定义工具")
+            val merged = cur.tools.toMutableList()
+            for (t in pack.tools) {
+                val i = merged.indexOfFirst { it.name == t.name }
+                if (i >= 0) merged[i] = t else merged.add(t)
+            }
+            io.mo.xiaoaiplug.toolpack.ToolPackStore.save(ctx, cur.copy(tools = merged))
+
+            buildString {
+                append("✅ 已添加 ").append(pack.tools.size).append(" 个工具:\n")
+                pack.tools.forEach { append("  · custom_").append(it.name).append('\n') }
+                if (v.warnings.isNotEmpty()) {
+                    append("\n").append(v.render()).append('\n')
+                }
+                append("\n下一步：用 tool_test 干跑验证，例如 tool_test(name=\"")
+                append(pack.tools.first().name).append("\")")
+            }
+        }
+    )
+
+    private val toolTest = Spec(
+        name = "tool_test",
+        description = "干跑一个自定义工具：只渲染命令不执行，返回最终命令",
+        modelHint = "写完工具后**必须**先用它验证。能看到参数替换后的真实命令，" +
+                "确认 shell 转义正确、没有残留占位符、命令符合预期，再真正调用。",
+        params = listOf(
+            Param("name", "string", "工具名（不含 custom_ 前缀）", required = true),
+            Param("args", "string", "参数 JSON，如 {\"dest\":\"天安门\"}")
+        ),
+        handler = { args, ctx ->
+            if (ctx == null) return@Spec "error: no context"
+            val name = args.optString("name", "").trim().removePrefix("custom_")
+            if (name.isEmpty()) return@Spec "error: 缺少 name"
+            val argsJson = args.optString("args", "{}").trim().ifEmpty { "{}" }
+
+            val pack = io.mo.xiaoaiplug.toolpack.ToolPackStore.load(ctx)
+                ?: return@Spec "还没有自定义工具"
+            val def = pack.tools.firstOrNull { it.name == name }
+                ?: return@Spec "找不到工具「$name」。可用: ${pack.tools.joinToString { it.name }}"
+
+            val parsed = runCatching { org.json.JSONObject(argsJson) }
+                .getOrElse { return@Spec "error: args 不是合法 JSON: ${it.message}" }
+
+            when (val a = def.action) {
+                is io.mo.xiaoaiplug.toolpack.ActionDef.Shell -> {
+                    val r = io.mo.xiaoaiplug.toolpack.TemplateRenderer.render(a.command, parsed)
+                    buildString {
+                        append("工具: custom_").append(def.name).append('\n')
+                        append("类型: shell").append('\n')
+                        append("mutating: ").append(def.mutating).append('\n')
+                        append("超时: ").append(def.timeoutSec).append("s\n\n")
+                        append("最终命令:\n").append(r.text).append('\n')
+                        if (r.missing.isNotEmpty()) {
+                            append("\n⚠️ 缺少参数: ").append(r.missing.joinToString { "{{$it}}" })
+                        }
+                        if (r.leftover) {
+                            append("\n⚠️ 有无法解析的占位符残留")
+                        }
+                        if (r.ok) append("\n✅ 渲染正常，可以实际调用")
+                    }
+                }
+                is io.mo.xiaoaiplug.toolpack.ActionDef.Http -> {
+                    val r = io.mo.xiaoaiplug.toolpack.TemplateRenderer.render(a.url, parsed, missingAs = null)
+                    buildString {
+                        append("工具: custom_").append(def.name).append('\n')
+                        append("类型: http ").append(a.method).append('\n')
+                        append("URL: ").append(r.text.replace("'", "")).append('\n')
+                        if (r.missing.isNotEmpty()) {
+                            append("\n⚠️ 缺少参数: ").append(r.missing.joinToString { "{{$it}}" })
+                        }
+                    }
+                }
+            }
+        }
+    )
+
+    private val toolRemove = Spec(
+        name = "tool_remove",
+        description = "删除一个自定义工具",
+        modelHint = "用户要求删掉某个工具时用。name 传工具名（不含 custom_ 前缀）。",
+        params = listOf(
+            Param("name", "string", "工具名", required = true)
+        ),
+        mutating = true,
+        handler = { args, ctx ->
+            if (ctx == null) return@Spec "error: no context"
+            val name = args.optString("name", "").trim().removePrefix("custom_")
+            if (name.isEmpty()) return@Spec "error: 缺少 name"
+            val before = io.mo.xiaoaiplug.toolpack.ToolPackStore.load(ctx)
+            val had = before?.tools?.any { it.name == name } == true
+            if (!had) return@Spec "找不到工具「$name」"
+            io.mo.xiaoaiplug.toolpack.ToolPackStore.removeTool(ctx, name)
+            val after = io.mo.xiaoaiplug.toolpack.ToolPackStore.load(ctx)
+            "✅ 已删除「$name」，还剩 ${after?.tools?.size ?: 0} 个工具"
+        }
+    )
+
+    // ================================================================
+    // 设备内省 —— 让模型能"看见"别的 App 的结构
+    //
+    // 为什么需要这一组：模型原先只知道包名+显示名，写不出能用的工具。
+    // 比如"怎么让高德导航"这件事，答案藏在它的 intent-filter 里
+    // （androidauto://navi 要带 lat/lon 才真算路），模型无从得知。
+    // 有了这五个工具，它能自己查、自己验、自己写。
+    //
+    // 全部走 PackageManager，不反编译 —— manifest 里的 intent-filter
+    // 已经覆盖绝大多数场景，反编译一个大 App 要几分钟，语音场景等不起。
+    // ================================================================
+
+    /** 组件信息里只列这些属性，太多了模型读不过来。 */
+    private fun componentLine(
+        kind: String, cls: String, exported: Boolean, launchMode: Int, enabled: Boolean
+    ): String {
+        val lm = when (launchMode) {
+            1 -> " singleTop"
+            2 -> " singleTask"
+            3 -> " singleInstance"
+            4 -> " singleInstancePerTask"
+            else -> ""
+        }
+        return "$kind $cls" +
+                (if (exported) " [exported]" else " [internal]") +
+                lm +
+                (if (!enabled) " [disabled]" else "")
+    }
+
+    /**
+     * 查一个 App 的四大组件清单。
+     *
+     * 模型用它来判断：入口在哪、有没有服务能绑、有没有接收器能发广播。
+     */
+    private val appComponents = Spec(
+        name = "app_components",
+        description = "列出应用的全部 Activity / Service / Receiver / Provider",
+        modelHint = "要弄清一个 App 有哪些入口、能不能绑服务、能不能发广播时用。" +
+                "配合 app_intent_filters 能搞清它支持哪些外部调用。",
+        params = listOf(
+            Param("package", "string", "目标包名，如 com.autonavi.amapauto", required = true)
+        ),
+        handler = { args, ctx ->
+            val pkg = args.optString("package", "").trim()
+            if (pkg.isEmpty()) return@Spec "error: 缺少 package"
+            val pm = ctx?.packageManager ?: return@Spec "error: no context"
+
+            val flags = android.content.pm.PackageManager.GET_ACTIVITIES or
+                    android.content.pm.PackageManager.GET_SERVICES or
+                    android.content.pm.PackageManager.GET_RECEIVERS or
+                    android.content.pm.PackageManager.GET_PROVIDERS
+
+            runCatching {
+                val pi = pm.getPackageInfo(pkg, flags)
+                val sb = StringBuilder()
+                sb.append("包名: ").append(pkg).append('\n')
+                sb.append("版本: ").append(pi.versionName).append(" (").append(pi.longVersionCode).append(")\n")
+                sb.append("目标SDK: ").append(pi.applicationInfo?.targetSdkVersion ?: 0).append('\n')
+
+                fun section(title: String, list: Array<out android.content.pm.ComponentInfo>?) {
+                    if (list.isNullOrEmpty()) return
+                    sb.append('\n').append(title).append(" (").append(list.size).append("):\n")
+                    for (c in list.take(40)) {
+                        val kind = when (c) {
+                            is android.content.pm.ActivityInfo -> "A"
+                            is android.content.pm.ServiceInfo -> "S"
+                            is android.content.pm.ProviderInfo -> "P"
+                            else -> "R"
+                        }
+                        val lm = (c as? android.content.pm.ActivityInfo)?.launchMode ?: 0
+                        sb.append("  ").append(componentLine(kind, c.name ?: "?", c.exported, lm, c.enabled)).append('\n')
+                    }
+                    if (list.size > 40) sb.append("  ...还有 ").append(list.size - 40).append(" 个\n")
+                }
+
+                section("Activity", pi.activities)
+                section("Service", pi.services)
+                section("Receiver", pi.receivers)
+                section("Provider", pi.providers)
+                sb.toString()
+            }.getOrElse { "error: ${it.message}" }
+        }
+    )
+
+    /**
+     * 查一个 App 声明的 intent-filter —— **这组工具里最重要的一个**。
+     *
+     * 外部能怎么调它（scheme/host/action）全在这里。模型据此推断出
+     * 「发什么 Intent 能让它干活」，而不是瞎猜。
+     */
+    private val appIntentFilters = Spec(
+        name = "app_intent_filters",
+        description = "列出应用所有组件的 intent-filter（action / scheme / host / 类别）",
+        modelHint = "要弄清「发什么 Intent 能调用这个 App」时用。" +
+                "比如想知道导航 App 支持哪些 URI，看 scheme + host 就知道。" +
+                "注意：这里只有 manifest 声明的静态 filter，运行时动态注册的看不到。",
+        params = listOf(
+            Param("package", "string", "目标包名", required = true),
+            Param("filter", "string", "只看包含该关键词的（如 navi、SEARCH），留空看全部")
+        ),
+        handler = { args, ctx ->
+            val pkg = args.optString("package", "").trim()
+            if (pkg.isEmpty()) return@Spec "error: 缺少 package"
+            val kw = args.optString("filter", "").trim()
+            val pm = ctx?.packageManager ?: return@Spec "error: no context"
+
+            runCatching {
+                val pi = pm.getPackageInfo(
+                    pkg,
+                    android.content.pm.PackageManager.GET_ACTIVITIES or
+                            android.content.pm.PackageManager.GET_SERVICES or
+                            android.content.pm.PackageManager.GET_RECEIVERS
+                )
+                val sb = StringBuilder()
+                var total = 0
+
+                fun dump(kind: String, comps: Array<out android.content.pm.ComponentInfo>?) {
+                    if (comps.isNullOrEmpty()) return
+                    for (c in comps) {
+                        // ComponentInfo.intentFilter 只带**第一个** filter —— 高德有 40+
+                        // 个 filter 挂在 MainMapActivity 上，用它会只看到一条。
+                        // 完整列表只能靠 queryIntentActivities 反查（见下面 collectFilters）。
+                        val filters = listOfNotNull(c.intentFilter)
+                        for (f in filters) {
+                            val actions = mutableListOf<String>()
+                            val cats = mutableListOf<String>()
+                            f.actionsIterator()?.forEach { actions.add(it) }
+                            f.categoriesIterator()?.forEach { cats.add(it) }
+
+                            // IntentFilter 没有 dataSchemes/dataAuthorities 这类属性，
+                            // 只有 countDataXxx() + getDataXxx(i) 这组方法。
+                            val schemes = (0 until f.countDataSchemes())
+                                .mapNotNull { f.getDataScheme(it) }
+                            // getDataAuthority 返回 AuthorityEntry，host 还要再取一层
+                            val hosts = (0 until f.countDataAuthorities())
+                                .mapNotNull { f.getDataAuthority(it)?.getHost() }
+                            val paths = (0 until f.countDataPaths())
+                                .mapNotNull { f.getDataPath(it)?.getPath() }
+
+                            val line = buildString {
+                                append(kind).append(' ').append(c.name)
+                                if (actions.isNotEmpty()) append("\n    action: ").append(actions.joinToString(", "))
+                                if (cats.isNotEmpty()) append("\n    category: ").append(cats.joinToString(", "))
+                                if (schemes.isNotEmpty()) append("\n    scheme: ").append(schemes.joinToString(", "))
+                                if (hosts.isNotEmpty()) append("\n    host: ").append(hosts.joinToString(", "))
+                                if (paths.isNotEmpty()) append("\n    path: ").append(paths.joinToString(", "))
+                            }
+                            if (kw.isEmpty() || line.contains(kw, true)) {
+                                sb.append(line).append('\n')
+                                total++
+                            }
+                        }
+                    }
+                }
+
+                dump("A", pi.activities)
+                dump("S", pi.services)
+                dump("R", pi.receivers)
+
+                // 上面每个组件只看到第一个 filter。用常见 action 反查一遍，
+                // 把漏掉的（尤其 VIEW + 各种 scheme/host）补回来。
+                val probes = listOf(
+                    android.content.Intent.ACTION_VIEW,
+                    android.content.Intent.ACTION_MAIN,
+                    android.content.Intent.ACTION_SEND,
+                    android.content.Intent.ACTION_SENDTO,
+                    "android.intent.action.SEARCH",
+                    "android.media.browse.MediaBrowserService",
+                    "android.service.notification.NotificationListenerService",
+                    "android.intent.action.MEDIA_BUTTON"
+                )
+                val seen = sb.toString()
+                for (a in probes) {
+                    runCatching {
+                        val it2 = android.content.Intent(a)
+                        if (a == android.content.Intent.ACTION_VIEW) {
+                            it2.addCategory(android.content.Intent.CATEGORY_DEFAULT)
+                        }
+                        val rs = pm.queryIntentActivities(it2, 0)
+                        for (r in rs ?: emptyList()) {
+                            if (r.activityInfo.packageName != pkg) continue
+                            val f = r.filter ?: continue
+                            val actions = mutableListOf<String>()
+                            val cats = mutableListOf<String>()
+                            f.actionsIterator()?.forEach { actions.add(it) }
+                            f.categoriesIterator()?.forEach { cats.add(it) }
+                            val schemes = (0 until f.countDataSchemes()).mapNotNull { f.getDataScheme(it) }
+                            val hosts = (0 until f.countDataAuthorities()).mapNotNull { f.getDataAuthority(it)?.getHost() }
+
+                            val line = buildString {
+                                append("A ").append(r.activityInfo.name)
+                                if (actions.isNotEmpty()) append("\n    action: ").append(actions.joinToString(", "))
+                                if (cats.isNotEmpty()) append("\n    category: ").append(cats.joinToString(", "))
+                                if (schemes.isNotEmpty()) append("\n    scheme: ").append(schemes.joinToString(", "))
+                                if (hosts.isNotEmpty()) append("\n    host: ").append(hosts.joinToString(", "))
+                            }
+                            if (kw.isEmpty() || line.contains(kw, true)) {
+                                if (!seen.contains(line)) {
+                                    sb.append(line).append('\n')
+                                    total++
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (total == 0) "没有匹配的 intent-filter（试过 A/S/R 共 ${(pi.activities?.size ?: 0) + (pi.services?.size ?: 0) + (pi.receivers?.size ?: 0)} 个组件）"
+                else "共 $total 条:\n\n$sb"
+            }.getOrElse { "error: ${it.message}" }
+        }
+    )
+
+    /**
+     * 试一个 Intent 谁能接 —— 验证假设用的。
+     *
+     * 模型猜出一个 URI 后，先用这个确认系统能 resolve 到目标 App，
+     * 再写进工具里，避免写出来的工具根本发不出去。
+     */
+    private val intentResolve = Spec(
+        name = "intent_resolve",
+        description = "测试一个 Intent / URI 会被哪些应用响应",
+        modelHint = "写好一个调用 URI 后，先用它确认系统能 resolve 到目标 App。" +
+                "比如 intent_resolve(uri=\"androidauto://navi?poiname=X\") 能确认高德接不接。",
+        params = listOf(
+            Param("uri", "string", "要测试的 URI，如 androidauto://navi?poiname=天安门", required = true),
+            Param("action", "string", "Intent action，默认 android.intent.action.VIEW"),
+            Param("package", "string", "限定包名（可选）")
+        ),
+        handler = { args, ctx ->
+            val uriStr = args.optString("uri", "").trim()
+            if (uriStr.isEmpty()) return@Spec "error: 缺少 uri"
+            val action = args.optString("action", android.content.Intent.ACTION_VIEW).trim()
+            val pkg = args.optString("package", "").trim()
+            val pm = ctx?.packageManager ?: return@Spec "error: no context"
+
+            runCatching {
+                val intent = android.content.Intent(action, android.net.Uri.parse(uriStr))
+                if (pkg.isNotEmpty()) intent.setPackage(pkg)
+                val list = pm.queryIntentActivities(intent, 0)
+                if (list.isNullOrEmpty()) {
+                    "没有任何应用响应这个 Intent" +
+                            (if (pkg.isNotEmpty()) "（已限定包名 $pkg）" else "") +
+                            "\n可能原因：scheme 拼错、目标 App 没装、或需要额外参数"
+                } else {
+                    val sb = StringBuilder("有 ${list.size} 个应用能响应:\n")
+                    for (r in list.take(15)) {
+                        sb.append("  ").append(r.activityInfo.packageName)
+                            .append(" / ").append(r.activityInfo.name).append('\n')
+                    }
+                    sb.toString()
+                }
+            }.getOrElse { "error: ${it.message}" }
+        }
+    )
+
+    /**
+     * 查权限声明与授予状态。
+     *
+     * 模型判断「这个 App 能不能干某件事」时用：比如没有 BLUETOOTH_CONNECT
+     * 就别指望它能控蓝牙。
+     */
+    private val appPermissions = Spec(
+        name = "app_permissions",
+        description = "列出应用的权限声明和授予状态",
+        modelHint = "判断某个 App 有没有能力做某件事时用（如控制蓝牙需要 BLUETOOTH_CONNECT）。" +
+                "granted=true 才是真的能用。",
+        params = listOf(
+            Param("package", "string", "目标包名", required = true),
+            Param("filter", "string", "只看包含该关键词的权限，如 BLUETOOTH")
+        ),
+        handler = { args, ctx ->
+            val pkg = args.optString("package", "").trim()
+            if (pkg.isEmpty()) return@Spec "error: 缺少 package"
+            val kw = args.optString("filter", "").trim().uppercase()
+            val pm = ctx?.packageManager ?: return@Spec "error: no context"
+
+            runCatching {
+                val pi = pm.getPackageInfo(pkg, android.content.pm.PackageManager.GET_PERMISSIONS)
+                val requested = pi.requestedPermissions ?: emptyArray()
+                val flags = pi.requestedPermissionsFlags ?: IntArray(0)
+                if (requested.isEmpty()) return@runCatching "该应用没有声明任何权限"
+
+                val sb = StringBuilder()
+                var n = 0
+                for (i in requested.indices) {
+                    val p = requested[i]
+                    if (kw.isNotEmpty() && !p.uppercase().contains(kw)) continue
+                    val granted = (flags.getOrNull(i) ?: 0) and
+                            android.content.pm.PackageInfo.REQUESTED_PERMISSION_GRANTED != 0
+                    sb.append(if (granted) "  ✓ " else "  ✗ ").append(p).append('\n')
+                    n++
+                }
+                if (n == 0) "没有匹配「$kw」的权限" else "共 $n 条（✓=已授予）:\n$sb"
+            }.getOrElse { "error: ${it.message}" }
+        }
+    )
+
+    /**
+     * 拿 APK 路径 —— 后续要分析文件（解包/看资源）时用。
+     */
+    private val appApkPath = Spec(
+        name = "app_apk_path",
+        description = "获取应用 APK 的文件路径、大小和安装位置",
+        modelHint = "需要拿到 APK 文件本身时用（比如要 unzip 看资源、或确认是不是 split APK）。",
+        params = listOf(
+            Param("package", "string", "目标包名", required = true)
+        ),
+        handler = { args, ctx ->
+            val pkg = args.optString("package", "").trim()
+            if (pkg.isEmpty()) return@Spec "error: 缺少 package"
+            val pm = ctx?.packageManager ?: return@Spec "error: no context"
+
+            runCatching {
+                val info = pm.getApplicationInfo(pkg, 0)
+                val apk = java.io.File(info.sourceDir)
+                val sizeMb = apk.length() / 1024.0 / 1024.0
+                val sb = StringBuilder()
+                sb.append("包名: ").append(pkg).append('\n')
+                sb.append("APK: ").append(info.sourceDir).append('\n')
+                sb.append("大小: ").append(String.format(Locale.ROOT, "%.1f", sizeMb)).append(" MB\n")
+                sb.append("系统应用: ").append((info.flags and android.content.pm.ApplicationInfo.FLAG_SYSTEM) != 0).append('\n')
+                if (info.splitSourceDirs?.isNotEmpty() == true) {
+                    sb.append("split APK (").append(info.splitSourceDirs.size).append(" 个):\n")
+                    for (s in info.splitSourceDirs) sb.append("  ").append(s).append('\n')
+                }
+                sb.toString()
+            }.getOrElse { "error: ${it.message}" }
+        }
+    )
+
     private val saveMemory = Spec(
         name = SAVE_MEMORY,
         description = "记住关于用户的长期信息(口味、家庭成员、习惯、称呼等)",

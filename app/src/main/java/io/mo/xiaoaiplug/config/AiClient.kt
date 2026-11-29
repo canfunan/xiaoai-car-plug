@@ -315,7 +315,7 @@ object AiClient {
         steps: MutableList<Pair<String, Long>>,
         thinking: ThinkingTrace
     ): String {
-        val specs = Tools.allSpecs(config.enabledTools, config.mcpServers)
+        val specs = Tools.allSpecs(config.enabledTools, config.mcpServers, ctx)
         val useNative = config.useNativeTools && nativeToolsSupported && specs.isNotEmpty()
         // 模型说"我没有这个能力"时,必须能一眼分清是**没给它工具**还是**给了它没用** ——
         // 光看答案分不出来,只能靠猜。
