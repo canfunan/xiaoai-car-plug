@@ -153,7 +153,7 @@ public final class AmapVoiceClient {
 
         IResultCallBack cb = new IResultCallBack.Stub() {
             @Override
-            public void onResult(int c, String payload) {
+            public void onJSONResultCallBack(int c, String payload) {
                 code.set(c);
                 result.set(payload);
                 done.countDown();
