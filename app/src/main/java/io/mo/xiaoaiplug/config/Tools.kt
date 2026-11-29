@@ -1368,27 +1368,42 @@ object Tools {
     /**
      * 导航到目的地。
      *
-     * ## 实测结论（2026-11-29，这台车机，高德车机版 9.5.0.600013）
+     * ## 两条路径（实测 2026-11-29，高德车机版 9.5.0.600013 + carplay 70.1-desktop）
      *
-     * 高德车机版只认 `androidauto://` 这个 scheme（`androidamap://` 直接 resolve 失败）。
-     * 但**光有 poiname 不会算路**，必须同时给 `lat` + `lon`：
+     * **A. 画中画路径（优先）** —— 当 `com.liunx.carplay` 装着时，把高德嵌进它的虚拟屏：
+     *
+     * ```
+     * am start -n com.liunx.carplay/.MainActivity --es openEmbedded com.autonavi.amapauto
+     * ```
+     *
+     * carplay 内部走 `VirtualDisplay` + `moveRootTaskToDisplay`，高德落在 displayId=6
+     * 的 `Carplay-2` 虚拟屏（1508x1026 @240dpi），carplay 截帧显示在卡片里。
+     * 实测 dumpsys 确认 `Display #6` 下有 `Task{com.autonavi.amapauto}`，
+     * `mCurrentFocus=...MainMapActivity`，且**主屏不被打断**。
+     *
+     * 前提：carplay 必须已经启动并 `bridgeReady`（冷启后约 15 秒），否则
+     * `openEmbedded` 只会走 `waitingPackage` 等待分支，什么都不做。
+     *
+     * **B. 全屏路径（兜底）** —— carplay 没装或没就绪时，直接拉高德到主屏。
+     *
+     * ## URI 的关键坑
+     *
+     * 高德车机版只认 `androidauto://`（`androidamap://` 直接 resolve 失败），
+     * 而且**光有 poiname 不会算路**，必须带 `lat` + `lon`：
      *
      * | URI | 结果 |
      * | --- | --- |
-     * | `androidauto://navi?poiname=天安门` | ❌ 只打开 MainMapActivity，不算路 |
-     * | `androidauto://navi?poiname=天安门&lat=..&lon=..` | ✅ 真的进导航 |
-     * | `androidauto://keywordNavi?keyword=天安门` | ❌ 只打开主界面 |
-     * | `androidauto://route?poiname=..&lat=..&lon=..` | ❌ 只打开主界面 |
-     *
-     * 所以关键是**地名必须转成经纬度**再拼进 URI。地理编码用系统 Geocoder，
-     * 拿不到坐标时才降级成「只搜索、不算路」，并且话术如实说明。
+     * | `androidauto://navi?poiname=天安门` | 只打开 MainMapActivity，不算路 |
+     * | `androidauto://navi?poiname=天安门&lat=..&lon=..` | 真的进导航 |
+     * | `androidauto://keywordNavi?keyword=天安门` | 只打开主界面 |
+     * | `androidauto://route?poiname=..&lat=..&lon=..` | 只打开主界面 |
      */
     private val navigateTo = Spec(
         name = "navigate_to",
         description = "导航到指定目的地",
         modelHint = "用户说「导航到X」「带我去X」「怎么去X」「去X」时用。" +
                 "只传地名即可，工具内部会地理编码成经纬度再发起算路。" +
-                "如果用户自己报了坐标，可以填 lat/lon 跳过编码。",
+                "装了 Carplay 卡片时导航会显示在卡片里，否则全屏打开地图。",
         params = listOf(
             Param("destination", "string", "目的地名称，如「天安门」「北京南站」", required = true),
             Param("lat", "string", "目的地纬度，如 39.9087（可选，留空则自动编码）"),
@@ -1403,60 +1418,100 @@ object Tools {
             var lat = args.optString("lat", "").trim().toDoubleOrNull() ?: 0.0
             var lon = args.optString("lon", "").trim().toDoubleOrNull() ?: 0.0
 
-            // 地名 → 坐标。没有坐标就发不出真导航，这是实测硬要求。
             if (lat == 0.0 || lon == 0.0) {
                 val geo = geocode(ctx, dest)
-                if (geo == null) {
-                    return@Spec openMapSearch(ctx, dest)
-                }
+                if (geo == null) return@Spec openMapSearch(ctx, dest)
                 lat = geo.first
                 lon = geo.second
             }
 
-            // 按优先级试各导航 App，都带上坐标
             val enc = Uri.encode(dest)
-            val candidates = listOf(
-                Triple("com.autonavi.amapauto",
-                    "androidauto://navi?sourceApplication=xiaoaiplug&poiname=$enc&lat=$lat&lon=$lon&dev=0",
-                    "高德车机版"),
-                Triple("com.autonavi.minimap",
-                    "androidamap://navi?sourceApplication=xiaoaiplug&poiname=$enc&lat=$lat&lon=$lon&dev=0&style=2",
-                    "高德"),
-                Triple("com.baidu.BaiduMap",
-                    "baidumap://map/direction?destination=$lat,$lon&destName=$enc&mode=driving&src=android.xiaoaiplug",
-                    "百度地图"),
-                Triple("com.tencent.map",
-                    "qqmap://map/routeplan?type=drive&tocoord=$lat,$lon&to=$enc&referer=xiaoaiplug",
-                    "腾讯地图")
-            )
+            val naviUri = "androidauto://navi?sourceApplication=xiaoaiplug" +
+                    "&poiname=$enc&lat=$lat&lon=$lon&dev=0"
 
-            for ((pkg, uri, label) in candidates) {
-                val installed = runCatching {
-                    ctx.packageManager.getPackageInfo(pkg, 0); true
-                }.getOrDefault(false)
-                if (!installed) continue
+            // ---------- A. 画中画路径 ----------
+            val carplayPkg = "com.liunx.carplay"
+            val carplayInstalled = runCatching {
+                ctx.packageManager.getPackageInfo(carplayPkg, 0); true
+            }.getOrDefault(false)
 
-                val ok = runCatching {
-                    ctx.startActivity(
-                        android.content.Intent(android.content.Intent.ACTION_VIEW, Uri.parse(uri))
-                            .setPackage(pkg)
-                            .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
-                    )
-                    true
-                }.getOrElse {
-                    Log.w("XiaoAiProbe", "导航 Intent 失败: $uri (${it.message})")
-                    false
-                }
-
-                if (ok) return@Spec "正在导航到「$dest」"
+            if (carplayInstalled && launchInCarplay(ctx, carplayPkg)) {
+                // 高德已在 carplay 虚拟屏里，稍等它 ready 再发算路
+                Thread.sleep(2500)
+                val ok = sendNaviUri(ctx, naviUri)
+                return@Spec if (ok) "正在导航到「$dest」（画中画）"
+                             else "已在地图卡片里打开高德，但算路请求失败"
             }
-            "没有找到可用的导航应用"
+
+            // ---------- B. 全屏兜底 ----------
+            val ok = sendNaviUri(ctx, naviUri)
+            if (ok) return@Spec "正在导航到「$dest」"
+            openMapSearch(ctx, dest)
         }
     )
 
     /**
+     * 把高德嵌进 carplay 的虚拟屏。
+     *
+     * carplay 的 `openEmbedded` extra → `openFull(pkg)` → `panes[slot].launch(pkg)`
+     * → `VirtualDisplay` + `moveRootTaskToDisplay`。
+     *
+     * 要求 carplay 已经 bridgeReady，否则内部只会设 `waitingPackage` 干等。
+     * 这里先确保它在跑：没进程就拉起并等一会儿。
+     */
+    private fun launchInCarplay(ctx: Context, carplayPkg: String): Boolean {
+        // 判断 carplay 是否活着：普通应用读不到别人的 /proc/<pid>/cmdline，
+        // 但 ActivityManager.getRunningAppProcesses 能拿到自己可见的进程列表。
+        val running = runCatching {
+            val am = ctx.getSystemService(Context.ACTIVITY_SERVICE)
+                as? android.app.ActivityManager ?: return@runCatching false
+            am.runningAppProcesses?.any { it.processName == carplayPkg } ?: false
+        }.getOrDefault(false)
+
+        if (!running) {
+            // 冷启动 carplay，给它 8 秒初始化 bridge
+            val launch = runCatching {
+                val i = ctx.packageManager.getLaunchIntentForPackage(carplayPkg)
+                    ?: return@runCatching false
+                i.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+                ctx.startActivity(i)
+                true
+            }.getOrElse { false }
+            if (!launch) return false
+            Thread.sleep(8000)
+        }
+
+        return runCatching {
+            ctx.startActivity(
+                android.content.Intent().apply {
+                    setClassName(carplayPkg, "$carplayPkg.MainActivity")
+                    addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+                    putExtra("openEmbedded", "com.autonavi.amapauto")
+                }
+            )
+            Log.i("XiaoAiProbe", "openEmbedded 已发送")
+            true
+        }.getOrElse {
+            Log.w("XiaoAiProbe", "openEmbedded 失败: ${it.message}")
+            false
+        }
+    }
+
+    /** 发算路 URI。必须带 lat/lon，否则高德只开主界面。 */
+    private fun sendNaviUri(ctx: Context, uri: String): Boolean = runCatching {
+        ctx.startActivity(
+            android.content.Intent(android.content.Intent.ACTION_VIEW, Uri.parse(uri))
+                .setPackage("com.autonavi.amapauto")
+                .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+        )
+        true
+    }.getOrElse {
+        Log.w("XiaoAiProbe", "导航 URI 失败: ${it.message}")
+        false
+    }
+
+    /**
      * 地名 → 坐标。系统 Geocoder，5 秒超时，失败返回 null。
-     * Geocoder 是同步网络调用，必须丢到别的线程，否则会卡住工具线程。
      */
     private fun geocode(ctx: Context, name: String): Pair<Double, Double>? {
         val ref = AtomicReference<Pair<Double, Double>?>(null)
@@ -1482,7 +1537,6 @@ object Tools {
 
     /**
      * 降级：没有坐标时只能打开地图搜索。
-     * 话术明确说是「搜索」，不承诺已经算路。
      */
     private fun openMapSearch(ctx: Context, dest: String): String {
         val enc = Uri.encode(dest)
