@@ -2715,97 +2715,72 @@ object Tools {
                 val sb = StringBuilder()
                 var total = 0
 
-                fun dump(kind: String, comps: Array<out android.content.pm.ComponentInfo>?) {
-                    if (comps.isNullOrEmpty()) return
-                    for (c in comps) {
-                        // ComponentInfo.intentFilter 只带**第一个** filter —— 高德有 40+
-                        // 个 filter 挂在 MainMapActivity 上，用它会只看到一条。
-                        // 完整列表只能靠 queryIntentActivities 反查（见下面 collectFilters）。
-                        // 显式标类型：ComponentInfo.intentFilter 在高 compileSdk 下
-                        // 会被推断成 platform type，listOfNotNull 泛型推不出来。
-                        val first: android.content.IntentFilter? = c.intentFilter
-                        val filters: List<android.content.IntentFilter> = listOfNotNull(first)
-                        for (f in filters) {
-                            val actions = mutableListOf<String>()
-                            val cats = mutableListOf<String>()
-                            f.actionsIterator()?.forEach { actions.add(it) }
-                            f.categoriesIterator()?.forEach { cats.add(it) }
-
-                            // IntentFilter 没有 dataSchemes/dataAuthorities 这类属性，
-                            // 只有 countDataXxx() + getDataXxx(i) 这组方法。
-                            val schemes = (0 until f.countDataSchemes())
-                                .mapNotNull { f.getDataScheme(it) }
-                            // getDataAuthority 返回 AuthorityEntry，host 还要再取一层
-                            val hosts = (0 until f.countDataAuthorities())
-                                .mapNotNull { f.getDataAuthority(it)?.getHost() }
-                            val paths = (0 until f.countDataPaths())
-                                .mapNotNull { f.getDataPath(it)?.getPath() }
-
-                            val line = buildString {
-                                append(kind).append(' ').append(c.name)
-                                if (actions.isNotEmpty()) append("\n    action: ").append(actions.joinToString(", "))
-                                if (cats.isNotEmpty()) append("\n    category: ").append(cats.joinToString(", "))
-                                if (schemes.isNotEmpty()) append("\n    scheme: ").append(schemes.joinToString(", "))
-                                if (hosts.isNotEmpty()) append("\n    host: ").append(hosts.joinToString(", "))
-                                if (paths.isNotEmpty()) append("\n    path: ").append(paths.joinToString(", "))
-                            }
-                            if (kw.isEmpty() || line.contains(kw, true)) {
-                                sb.append(line).append('\n')
-                                total++
-                            }
-                        }
-                    }
-                }
-
-                dump("A", pi.activities)
-                dump("S", pi.services)
-                dump("R", pi.receivers)
-
-                // 上面每个组件只看到第一个 filter。用常见 action 反查一遍，
-                // 把漏掉的（尤其 VIEW + 各种 scheme/host）补回来。
+                // ComponentInfo / PackageItemInfo 都**没有** intentFilter 属性 ——
+                // 那个字段只存在于 ResolveInfo。所以不能从组件列表直接读 filter，
+                // 只能靠 queryIntentActivities 反查。这也是唯一能拿到全部 filter 的办法。
                 val probes = listOf(
                     android.content.Intent.ACTION_VIEW,
                     android.content.Intent.ACTION_MAIN,
                     android.content.Intent.ACTION_SEND,
                     android.content.Intent.ACTION_SENDTO,
+                    android.content.Intent.ACTION_DIAL,
                     "android.intent.action.SEARCH",
                     "android.media.browse.MediaBrowserService",
                     "android.service.notification.NotificationListenerService",
-                    "android.intent.action.MEDIA_BUTTON"
+                    "android.intent.action.MEDIA_BUTTON",
+                    "android.intent.action.BOOT_COMPLETED"
                 )
-                val seen = sb.toString()
+                val emitted = mutableSetOf<String>()
+
+                fun emit(kind: String, compName: String?, f: android.content.IntentFilter) {
+                    val actions = mutableListOf<String>()
+                    val cats = mutableListOf<String>()
+                    f.actionsIterator()?.forEach { actions.add(it) }
+                    f.categoriesIterator()?.forEach { cats.add(it) }
+                    val schemes: List<String> = (0 until f.countDataSchemes())
+                        .mapNotNull { f.getDataScheme(it) }
+                    val hosts: List<String> = (0 until f.countDataAuthorities())
+                        .mapNotNull { f.getDataAuthority(it)?.getHost() }
+                    val paths: List<String> = (0 until f.countDataPaths())
+                        .mapNotNull { f.getDataPath(it)?.getPath() }
+
+                    val line = buildString {
+                        append(kind).append(' ').append(compName ?: "?")
+                        if (actions.isNotEmpty()) append("\n    action: ").append(actions.joinToString(", "))
+                        if (cats.isNotEmpty()) append("\n    category: ").append(cats.joinToString(", "))
+                        if (schemes.isNotEmpty()) append("\n    scheme: ").append(schemes.joinToString(", "))
+                        if (hosts.isNotEmpty()) append("\n    host: ").append(hosts.joinToString(", "))
+                        if (paths.isNotEmpty()) append("\n    path: ").append(paths.joinToString(", "))
+                    }
+                    if (kw.isNotEmpty() && !line.contains(kw, true)) return
+                    if (!emitted.add(line)) return
+                    sb.append(line).append('\n')
+                    total++
+                }
+
+                // 逐个 action 反查，把目标包的所有 filter 捞出来
                 for (a in probes) {
                     runCatching {
-                        val it2 = android.content.Intent(a)
-                        if (a == android.content.Intent.ACTION_VIEW) {
-                            it2.addCategory(android.content.Intent.CATEGORY_DEFAULT)
-                        }
-                        val rs = pm.queryIntentActivities(it2, 0)
-                        for (r in rs ?: emptyList()) {
-                            if (r.activityInfo.packageName != pkg) continue
+                        val probe = android.content.Intent(a)
+                        val rs: List<android.content.pm.ResolveInfo> =
+                            pm.queryIntentActivities(probe, 0) ?: emptyList()
+                        for (r in rs) {
+                            val ai = r.activityInfo ?: continue
+                            if (ai.packageName != pkg) continue
                             val f: android.content.IntentFilter = r.filter ?: continue
-                            val actions = mutableListOf<String>()
-                            val cats = mutableListOf<String>()
-                            f.actionsIterator()?.forEach { actions.add(it) }
-                            f.categoriesIterator()?.forEach { cats.add(it) }
-                            val schemes: List<String> = (0 until f.countDataSchemes()).mapNotNull { f.getDataScheme(it) }
-                            val hosts: List<String> = (0 until f.countDataAuthorities()).mapNotNull { f.getDataAuthority(it)?.getHost() }
-
-                            val line = buildString {
-                                append("A ").append(r.activityInfo.name)
-                                if (actions.isNotEmpty()) append("\n    action: ").append(actions.joinToString(", "))
-                                if (cats.isNotEmpty()) append("\n    category: ").append(cats.joinToString(", "))
-                                if (schemes.isNotEmpty()) append("\n    scheme: ").append(schemes.joinToString(", "))
-                                if (hosts.isNotEmpty()) append("\n    host: ").append(hosts.joinToString(", "))
-                            }
-                            if (kw.isEmpty() || line.contains(kw, true)) {
-                                if (!seen.contains(line)) {
-                                    sb.append(line).append('\n')
-                                    total++
-                                }
-                            }
+                            emit("A", ai.name, f)
                         }
                     }
+                }
+
+                // Service / Receiver 的 filter 拿不到 ResolveInfo，只能从组件信息里
+                // 拿到「有没有声明 filter」这个事实，用于提示模型去别处查。
+                val svcCount = pi.services?.count { it.exported } ?: 0
+                val rcvCount = pi.receivers?.count { it.exported } ?: 0
+                if (total == 0 && (svcCount + rcvCount) > 0) {
+                    sb.append("注意：该包有 $svcCount 个 exported Service、$rcvCount 个 exported Receiver，\n")
+                    sb.append("但它们的 intent-filter 无法通过 queryIntentActivities 拿到。\n")
+                    sb.append("用 app_components 看组件清单，或直接按 action 名发 Intent 试。\n")
                 }
 
                 if (total == 0) "没有匹配的 intent-filter（试过 A/S/R 共 ${(pi.activities?.size ?: 0) + (pi.services?.size ?: 0) + (pi.receivers?.size ?: 0)} 个组件）"
