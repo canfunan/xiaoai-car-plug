@@ -64,7 +64,9 @@ public interface IDataProtocol extends IInterface {
                     data.writeString(method);
                     data.writeInt(token);
                     data.writeString(paramsJson);
-                    data.writeStrongInterface(callback);
+                    // 和 Jovi 的写法完全一致：writeStrongBinder(asBinder())
+                    // writeStrongInterface 在 Parcel 层等价，但照抄能排除变量
+                    data.writeStrongBinder(callback == null ? null : callback.asBinder());
                     remote.transact(1, data, reply, 0);
                     reply.readException();
                 } finally {
@@ -80,7 +82,7 @@ public interface IDataProtocol extends IInterface {
                 Parcel reply = Parcel.obtain();
                 try {
                     data.writeInterfaceToken(DESCRIPTOR);
-                    data.writeStrongInterface(callback);
+                    data.writeStrongBinder(callback == null ? null : callback.asBinder());
                     remote.transact(2, data, reply, 0);
                     reply.readException();
                 } finally {
