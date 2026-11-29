@@ -31,3 +31,8 @@
 -dontwarn org.luckypray.dexkit.**
 
 -dontwarn org.jetbrains.annotations.**
+
+# ---- 自定义工具包 ----
+# 这几个类被 Tools 的 handler 闭包引用，R8 会内联/混淆。
+# 混淆后功能仍正常，但崩溃栈和日志里的类名会变成 a.b.c，排查困难，所以保留。
+-keep class io.mo.xiaoaiplug.toolpack.** { *; }
