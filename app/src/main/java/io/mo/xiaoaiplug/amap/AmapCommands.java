@@ -11,8 +11,9 @@ import org.json.JSONObject;
  *
  * 全部信息来自 Jovi 语音 14.8.9.15 内嵌 SDK 的反编译结果。
  *
- * 注：`JSONObject.put()` 在 Android 上声明抛 JSONException（受检），
- * 每个方法都要 try/catch —— 用 {@link #json()} 内部消化掉，保持调用侧干净。
+ * 注意：Android 的 `JSONObject.put()` 声明抛 `JSONException`（受检异常），
+ * 所以每个方法内部都要 try/catch。这里不用链式 put —— 链式会让返回类型退化成
+ * `JSONObject`，异常检查重新出现，反而不如平铺清楚。
  */
 public final class AmapCommands {
 
@@ -45,11 +46,21 @@ public final class AmapCommands {
 
     /** 搜索 POI。对应 VoiceQueryModel 的 keyword 字段。 */
     public static JSONObject searchPoi(String keyword) {
-        return json().put("keyword", keyword);
+        JSONObject o = new JSONObject();
+        try {
+            o.put("keyword", keyword);
+        } catch (JSONException ignored) {
+        }
+        return o;
     }
 
     public static JSONObject searchTurnPage(int page) {
-        return json().put("page", page);
+        JSONObject o = new JSONObject();
+        try {
+            o.put("page", page);
+        } catch (JSONException ignored) {
+        }
+        return o;
     }
 
     /**
@@ -58,77 +69,69 @@ public final class AmapCommands {
      * 对应 PoiSelector：type（0起/1途/2终/3其他）、index（从 1 开始）、loopIndex。
      */
     public static JSONObject selectPoi(int type, int index, int loopIndex) {
-        return json()
-                .put("type", type)
-                .put("index", index)
-                .put("loopIndex", loopIndex);
-    }
-
-    public static JSONObject requestRoute(int requestMode, String params) {
-        JSONObject o = json().put("requestMode", requestMode);
-        if (params != null && !params.isEmpty()) o.put("params", params);
+        JSONObject o = new JSONObject();
+        try {
+            o.put("type", type);
+            o.put("index", index);
+            o.put("loopIndex", loopIndex);
+        } catch (JSONException ignored) {
+        }
         return o;
     }
 
-    public static JSONObject exitNavi() { return json(); }
+    public static JSONObject requestRoute(int requestMode, String params) {
+        JSONObject o = new JSONObject();
+        try {
+            o.put("requestMode", requestMode);
+            if (params != null && !params.isEmpty()) {
+                o.put("params", params);
+            }
+        } catch (JSONException ignored) {
+        }
+        return o;
+    }
 
-    public static JSONObject getNaviStatus() { return json(); }
+    public static JSONObject exitNavi() { return new JSONObject(); }
 
-    public static JSONObject getCurrentLocation() { return json(); }
+    public static JSONObject getNaviStatus() { return new JSONObject(); }
+
+    public static JSONObject getCurrentLocation() { return new JSONObject(); }
 
     public static JSONObject mute(boolean on) {
-        return json().put("mute", on ? 1 : 0);
+        JSONObject o = new JSONObject();
+        try {
+            o.put("mute", on ? 1 : 0);
+        } catch (JSONException ignored) {
+        }
+        return o;
     }
 
     public static JSONObject adjustVolume(int delta) {
-        return json().put("volume", delta);
+        JSONObject o = new JSONObject();
+        try {
+            o.put("volume", delta);
+        } catch (JSONException ignored) {
+        }
+        return o;
     }
 
     public static JSONObject previewMap(boolean on) {
-        return json().put("preview", on ? 1 : 0);
+        JSONObject o = new JSONObject();
+        try {
+            o.put("preview", on ? 1 : 0);
+        } catch (JSONException ignored) {
+        }
+        return o;
     }
 
     public static JSONObject setTraffic(boolean on) {
-        return json().put("traffic", on ? 1 : 0);
+        JSONObject o = new JSONObject();
+        try {
+            o.put("traffic", on ? 1 : 0);
+        } catch (JSONException ignored) {
+        }
+        return o;
     }
 
-    public static JSONObject empty() { return json(); }
-
-    // ---------------- 内部 ----------------
-
-    /**
-     * 建一个可链式 put 的 JSONObject。
-     *
-     * 返回的是子类，把 put 的受检异常吞掉 —— Android 的 JSONObject.put 只会因为
-     * key 为 null 或值类型不支持而抛，这里 key 全是字面量、值全是基本类型，
-     * 实际不会发生。
-     */
-    private static SafeJson json() { return new SafeJson(); }
-
-    static final class SafeJson extends JSONObject {
-        @Override
-        public JSONObject put(String name, boolean value) {
-            try { return super.put(name, value); } catch (JSONException e) { return this; }
-        }
-
-        @Override
-        public JSONObject put(String name, double value) {
-            try { return super.put(name, value); } catch (JSONException e) { return this; }
-        }
-
-        @Override
-        public JSONObject put(String name, int value) {
-            try { return super.put(name, value); } catch (JSONException e) { return this; }
-        }
-
-        @Override
-        public JSONObject put(String name, long value) {
-            try { return super.put(name, value); } catch (JSONException e) { return this; }
-        }
-
-        @Override
-        public JSONObject put(String name, Object value) {
-            try { return super.put(name, value); } catch (JSONException e) { return this; }
-        }
-    }
+    public static JSONObject empty() { return new JSONObject(); }
 }
