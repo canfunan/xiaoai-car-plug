@@ -90,11 +90,11 @@ object Tools {
             runShell, deviceStatus, wifiInfo, networkInfo, topMemoryApps, topStorageApps,
             listApps, launchApp, sendMessage, queryContacts, readFile,
             getSetting, setSetting,
-            mediaControl, setVolume, navigateTo, playMusic, bluetoothControl, quickToggle,
+            mediaControl, setVolume, navigateTo, bluetoothControl, quickToggle,
             currentTime, recentNotifications, clipboard, getLocation, weather,
             readSmsCode, getScreenContent, uiObserve, uiAct, getLogcat, appStateControl,
             appComponents, appIntentFilters, intentResolve, appPermissions, appApkPath,
-            naviSearch, naviSelect,
+            naviSearch, naviSelect, naviGo, naviControl, musicPlay, musicControl,
             toolList, toolAdd, toolTest, toolRemove,
             saveMemory
         )
@@ -1629,77 +1629,6 @@ object Tools {
      * 其他音乐 App(QQ音乐车机版/酷狗/网易云)没有公开的点播 action,
      * 只能兜底:拉起 App 后按播放键,所以话术说「已打开」而不是「正在播放」。
      */
-    private val playMusic = Spec(
-        name = "play_music",
-        description = "点播指定歌曲或歌手",
-        modelHint = "用户说「播放X」「来一首X」「我想听X」「放周杰伦的歌」时用。" +
-                "song 传歌名,singer 传歌手名,能分开就分开传,匹配更准。" +
-                "只有歌手没有歌名时,把歌手名传 singer、song 留空。" +
-                "注意:酷我能精确点播,其他音乐 App 只能拉起后播放,话术会体现差别。",
-        params = listOf(
-            Param("song", "string", "歌名,如「稻香」;只有歌手时可留空"),
-            Param("singer", "string", "歌手名,如「周杰伦」")
-        ),
-        mutating = true,
-        handler = { args, ctx ->
-            val song = args.optString("song", "").trim()
-            val singer = args.optString("singer", "").trim()
-            if (song.isEmpty() && singer.isEmpty()) return@Spec "error: 缺少歌名或歌手"
-
-            val kuwo = "cn.kuwo.kwmusiccar"
-            val kuwoInstalled = runCatching {
-                ctx?.packageManager?.getPackageInfo(kuwo, 0); true
-            }.getOrDefault(false)
-
-            if (kuwoInstalled) {
-                val ok = runCatching {
-                    val i = android.content.Intent("cn.kuwo.kwmusicauto.action.SEARCH_MUSIC")
-                        .setPackage(kuwo)
-                        .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
-                        .putExtra("name", song)
-                        .putExtra("singer", singer)
-                        .putExtra("album", "")
-                        .putExtra("cn.kuwo.kwmusicauto.version", 3)
-                    ctx?.startActivity(i)
-                    true
-                }.getOrElse { false }
-
-                if (ok) {
-                    return@Spec when {
-                        song.isNotEmpty() && singer.isNotEmpty() -> "正在播放 $singer 的《$song》"
-                        song.isNotEmpty() -> "正在播放《$song》"
-                        else -> "正在播放 $singer 的歌"
-                    }
-                }
-            }
-
-            // 兜底:拉起任一音乐 App 后按播放
-            val fallbacks = listOf(
-                "com.tencent.qqmusiccar" to "QQ音乐",
-                "com.kugou.android.auto" to "酷狗音乐",
-                "com.netease.cloudmusic" to "网易云音乐"
-            )
-            for ((pkg, label) in fallbacks) {
-                val installed = runCatching {
-                    ctx?.packageManager?.getPackageInfo(pkg, 0); true
-                }.getOrDefault(false)
-                if (!installed) continue
-                val launched = runCatching {
-                    val i = ctx?.packageManager?.getLaunchIntentForPackage(pkg)
-                        ?: return@runCatching false
-                    i.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
-                    ctx?.startActivity(i)
-                    true
-                }.getOrElse { false }
-                if (launched) {
-                    sh("input keyevent 126")
-                    return@Spec "已打开$label,但无法精确点播《$song》"
-                }
-            }
-            "没有找到可用的音乐应用"
-        }
-    )
-
     // ---------------------------------------------------------------- 蓝牙
 
     /**
@@ -2460,21 +2389,47 @@ object Tools {
     /** 上一次搜索的候选，供 navi_select 使用。 */
     private data class NavCandidates(
         val keyword: String,
-        val names: List<String>,
+        val pois: List<io.mo.xiaoaiplug.amap.PoiModel>,
         val at: Long,
     )
 
     @Volatile
     private var navCandidates: NavCandidates? = null
 
-    private const val NAV_CANDIDATE_TTL_MS = 60_000L
+    private const val NAV_CANDIDATE_TTL_MS = 120_000L
+
+    /** 从服务端响应里尽力抽出候选数组 —— 协议没公开，兼容几种常见 key。 */
+    private fun extractPois(resp: org.json.JSONObject): List<io.mo.xiaoaiplug.amap.PoiModel> {
+        val out = ArrayList<io.mo.xiaoaiplug.amap.PoiModel>()
+        val keys = listOf("poiList", "pois", "data", "list", "result", "items")
+        var arr: org.json.JSONArray? = null
+        for (k in keys) {
+            arr = resp.optJSONArray(k)
+            if (arr != null) break
+            // data 里还可能再包一层
+            val nested = resp.optJSONObject(k)
+            if (nested != null) {
+                for (k2 in keys) {
+                    arr = nested.optJSONArray(k2)
+                    if (arr != null) break
+                }
+            }
+            if (arr != null) break
+        }
+        if (arr != null) {
+            for (i in 0 until arr.length()) {
+                io.mo.xiaoaiplug.amap.PoiModel.from(arr.optJSONObject(i))?.let { out.add(it) }
+            }
+        }
+        return out
+    }
 
     private val naviSearch = Spec(
         name = "navi_search",
         description = "搜索目的地并列出候选（不直接导航）",
-        modelHint = "用户说「导航到X」但X可能有多个地点时用。" +
-                "返回候选列表后，把选项念给用户，等他选定再用 navi_select。" +
-                "只有唯一候选时才可以直接 navi_go。",
+        modelHint = "用户说「导航到X」时**优先用它**，因为X通常有多个地点。" +
+                "拿到候选后把选项念给用户（带序号），等他选定再用 navi_select。" +
+                "只有明确唯一时才用 navi_go 直接导航。",
         params = listOf(
             Param("keyword", "string", "要搜的地点，如 天安门", required = true)
         ),
@@ -2492,34 +2447,27 @@ object Tools {
                 ctx,
                 io.mo.xiaoaiplug.amap.AmapCommands.SEARCH_POI_INFO,
                 io.mo.xiaoaiplug.amap.AmapCommands.searchPoi(kw),
-            ) ?: return@Spec "搜索失败：高德服务无响应（可能需要在手机上打开一次高德授权）"
+            ) ?: return@Spec "搜索失败：高德服务无响应（可能需要在手机上手动打开一次高德）"
 
-            // 服务端返回结构未公开，尽量兼容几种常见形态
-            val names = ArrayList<String>()
-            runCatching {
-                val arr = resp.optJSONArray("poiList")
-                    ?: resp.optJSONArray("pois")
-                    ?: resp.optJSONArray("data")
-                if (arr != null) {
-                    for (i in 0 until arr.length()) {
-                        val o = arr.optJSONObject(i) ?: continue
-                        val n = o.optString("poiName", o.optString("name", "")).trim()
-                        if (n.isNotEmpty()) names.add(n)
-                    }
-                }
-            }
-
-            if (names.isEmpty()) {
-                return@Spec "搜索「$kw」没有返回候选。服务端原始响应：\n" +
+            val pois = extractPois(resp)
+            if (pois.isEmpty()) {
+                return@Spec "搜索「$kw」没有解析出候选。服务端原始响应：\n" +
                         resp.toString().take(1500)
             }
 
-            navCandidates = NavCandidates(kw, names, System.currentTimeMillis())
+            navCandidates = NavCandidates(kw, pois, System.currentTimeMillis())
 
             buildString {
-                append("搜索「").append(kw).append("」找到 ").append(names.size).append(" 个结果:\n")
-                names.forEachIndexed { i, n -> append("  ").append(i + 1).append(". ").append(n).append('\n') }
-                append("\n请把选项念给用户，等他选定后调用 navi_select(index=N)。")
+                append("搜索「").append(kw).append("」找到 ").append(pois.size).append(" 个结果:\n")
+                pois.forEachIndexed { i, p ->
+                    append("  ").append(i + 1).append(". ").append(p.display())
+                    if (p.hasCoord()) {
+                        append("  (").append(String.format(Locale.ROOT, "%.5f", p.navLat()))
+                            .append(", ").append(String.format(Locale.ROOT, "%.5f", p.navLon())).append(')')
+                    }
+                    append('\n')
+                }
+                append("\n把选项念给用户，等他选定后调用 navi_select(index=N)。")
             }
         }
     )
@@ -2528,7 +2476,7 @@ object Tools {
         name = "navi_select",
         description = "从上次搜索结果里选中第 N 个并发起导航",
         modelHint = "用户说「第2个」「第二个」「就这个」时用。index 从 1 开始。" +
-                "必须先调用过 navi_search。",
+                "必须先调用过 navi_search。选中后会自动在车机版高德发起导航。",
         params = listOf(
             Param("index", "integer", "候选序号，从 1 开始", required = true)
         ),
@@ -2542,31 +2490,235 @@ object Tools {
                 ?: return@Spec "还没有搜索结果。先用 navi_search 搜一下。"
             if (System.currentTimeMillis() - c.at > NAV_CANDIDATE_TTL_MS) {
                 navCandidates = null
-                return@Spec "候选已过期（超过 60 秒），请重新说一次目的地。"
+                return@Spec "候选已过期（超过 120 秒），请重新说一次目的地。"
             }
-            if (idx > c.names.size) {
-                return@Spec "只有 ${c.names.size} 个候选，没有第 $idx 个"
+            if (idx > c.pois.size) {
+                return@Spec "只有 ${c.pois.size} 个候选，没有第 $idx 个"
             }
 
-            val resp = io.mo.xiaoaiplug.amap.AmapVoiceClient.send(
+            val picked = c.pois[idx - 1]
+
+            // 1) 告诉高德选中第几个（保持它内部状态一致）
+            val selResp = io.mo.xiaoaiplug.amap.AmapVoiceClient.send(
                 ctx,
                 io.mo.xiaoaiplug.amap.AmapCommands.SELECT_POI,
                 io.mo.xiaoaiplug.amap.AmapCommands.selectPoi(
-                    io.mo.xiaoaiplug.amap.AmapCommands.POI_TYPE_END, idx),
+                    io.mo.xiaoaiplug.amap.AmapCommands.POI_TYPE_END, idx, 0),
             )
 
-            if (resp == null) {
-                return@Spec "选中失败：高德服务无响应"
-            }
+            // 2) 用坐标在车机版发起导航（车机版没有 AIDL，只能走 URI）
+            val navOk = if (picked.hasCoord()) {
+                val enc = Uri.encode(picked.display())
+                val lat = picked.navLat()
+                val lon = picked.navLon()
+                val uri = "androidauto://navi?sourceApplication=xiaoaiplug" +
+                        "&poiname=$enc&lat=$lat&lon=$lon&dev=0"
+                runCatching {
+                    ctx.startActivity(
+                        android.content.Intent(android.content.Intent.ACTION_VIEW, Uri.parse(uri))
+                            .setPackage("com.autonavi.amapauto")
+                            .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+                    )
+                    true
+                }.getOrElse { false }
+            } else false
 
-            val picked = c.names[idx - 1]
             navCandidates = null
-            "已选中「$picked」（第 $idx 个），正在发起导航。\n" +
-                    "服务端响应：${resp.toString().take(800)}"
+
+            buildString {
+                append("已选中第 ").append(idx).append(" 个：「").append(picked.display()).append("」\n")
+                if (navOk) {
+                    append("正在车机版高德发起导航。")
+                } else if (picked.hasCoord()) {
+                    append("车机版导航启动失败，可以手动打开高德。")
+                } else {
+                    append("这个候选没有坐标，无法直接导航。")
+                }
+                if (selResp == null) {
+                    append("\n（注：高德选中指令无响应，但导航已按坐标发起）")
+                }
+            }
+        }
+    )
+
+    /** 直接按坐标导航，跳过候选选择。 */
+    private val naviGo = Spec(
+        name = "navi_go",
+        description = "直接导航到指定坐标（不选候选）",
+        modelHint = "已经知道确切坐标时用。如果不确定地点，先用 navi_search。" +
+                "也可以用于导航回家/公司这类固定地点。",
+        params = listOf(
+            Param("name", "string", "地点名称，用于播报和地图显示", required = true),
+            Param("lat", "string", "纬度，如 39.9087", required = true),
+            Param("lon", "string", "经度，如 116.3975", required = true)
+        ),
+        mutating = true,
+        handler = { args, ctx ->
+            if (ctx == null) return@Spec "error: no context"
+            val name = args.optString("name", "").trim()
+            val lat = args.optString("lat", "").trim()
+            val lon = args.optString("lon", "").trim()
+            if (name.isEmpty() || lat.isEmpty() || lon.isEmpty()) {
+                return@Spec "error: 需要 name / lat / lon"
+            }
+            val enc = Uri.encode(name)
+            val uri = "androidauto://navi?sourceApplication=xiaoaiplug" +
+                    "&poiname=$enc&lat=$lat&lon=$lon&dev=0"
+            runCatching {
+                ctx.startActivity(
+                    android.content.Intent(android.content.Intent.ACTION_VIEW, Uri.parse(uri))
+                        .setPackage("com.autonavi.amapauto")
+                        .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+                )
+                "正在导航到「$name」"
+            }.getOrElse { "导航启动失败: ${it.message}" }
+        }
+    )
+
+    /** 导航控制：退出 / 状态 / 静音 / 音量。 */
+    private val naviControl = Spec(
+        name = "navi_control",
+        description = "导航控制：退出、查状态、静音、调音量",
+        modelHint = "用户说「退出导航」「取消导航」「导航静音」「声音大点」时用。",
+        params = listOf(
+            Param("action", "string", "动作", required = true,
+                enum = listOf("exit", "status", "mute_on", "mute_off", "volume_up", "volume_down"))
+        ),
+        mutating = true,
+        handler = { args, ctx ->
+            if (ctx == null) return@Spec "error: no context"
+            val act = args.optString("action", "").trim()
+            val C = io.mo.xiaoaiplug.amap.AmapCommands
+            val (method, params) = when (act) {
+                "exit" -> C.EXIT_NAVI to C.exitNavi()
+                "status" -> C.GET_NAVI_STATUS to C.getNaviStatus()
+                "mute_on" -> C.MUTE to C.mute(true)
+                "mute_off" -> C.MUTE to C.mute(false)
+                "volume_up" -> C.ADJUST_VOLUME to C.adjustVolume(1)
+                "volume_down" -> C.ADJUST_VOLUME to C.adjustVolume(-1)
+                else -> return@Spec "error: 不支持的 action「$act」"
+            }
+            val resp = io.mo.xiaoaiplug.amap.AmapVoiceClient.send(ctx, method, params)
+                ?: return@Spec "高德服务无响应"
+            "已执行 $act\n响应：${resp.toString().take(800)}"
         }
     )
 
     // ================================================================
+    // 音乐控制
+    //
+    // 酷我的点播 action 是实测跑通的（2026-11-29 车机验证）：
+    //   必须 startActivity + version=3，sendBroadcast 会静默失败。
+    // Jovi 里没有可提取的音乐实现（它走云端技能），所以这块用实测方案。
+    // ================================================================
+
+    private const val KUWO_CAR = "cn.kuwo.kwmusiccar"
+    private const val KUWO_SEARCH = "cn.kuwo.kwmusicauto.action.SEARCH_MUSIC"
+
+    /** 点播歌曲/歌手。 */
+    private val musicPlay = Spec(
+        name = "music_play",
+        description = "点播歌曲或歌手（酷我车机版）",
+        modelHint = "用户说「播放X」「来一首X」「我想听X」「放周杰伦的歌」时用。" +
+                "song 传歌名、singer 传歌手，能分开就分开，匹配更准。" +
+                "只有歌手没歌名时 song 留空、singer 填歌手名。",
+        params = listOf(
+            Param("song", "string", "歌名，如 稻香；只有歌手时可留空"),
+            Param("singer", "string", "歌手名，如 周杰伦")
+        ),
+        mutating = true,
+        handler = { args, ctx ->
+            if (ctx == null) return@Spec "error: no context"
+            val song = args.optString("song", "").trim()
+            val singer = args.optString("singer", "").trim()
+            if (song.isEmpty() && singer.isEmpty()) return@Spec "error: 缺少歌名或歌手"
+
+            val installed = runCatching {
+                ctx.packageManager.getPackageInfo(KUWO_CAR, 0); true
+            }.getOrDefault(false)
+
+            if (!installed) {
+                // 兜底：拉起任一音乐 App 后按播放键
+                for (pkg in listOf("com.tencent.qqmusiccar", "com.kugou.android.auto",
+                        "com.netease.cloudmusic")) {
+                    val ok = runCatching {
+                        ctx.packageManager.getPackageInfo(pkg, 0); true
+                    }.getOrDefault(false)
+                    if (!ok) continue
+                    val launched = runCatching {
+                        val i = ctx.packageManager.getLaunchIntentForPackage(pkg)
+                            ?: return@runCatching false
+                        i.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+                        ctx.startActivity(i)
+                        true
+                    }.getOrElse { false }
+                    if (launched) {
+                        sh("input keyevent 126")
+                        return@Spec "已打开音乐应用，但无法精确点播（酷我车机版未安装）"
+                    }
+                }
+                return@Spec "没有找到可用的音乐应用"
+            }
+
+            val ok = runCatching {
+                ctx.startActivity(
+                    android.content.Intent(KUWO_SEARCH).apply {
+                        setPackage(KUWO_CAR)
+                        addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+                        putExtra("name", song)
+                        putExtra("singer", singer)
+                        putExtra("album", "")
+                        // version=3 是必须的，新版车机酷我缺这个会忽略请求
+                        putExtra("cn.kuwo.kwmusicauto.version", 3)
+                    }
+                )
+                true
+            }.getOrElse { false }
+
+            if (!ok) return@Spec "酷我点播请求发送失败"
+
+            when {
+                song.isNotEmpty() && singer.isNotEmpty() -> "正在播放 ${singer} 的《${song}》"
+                song.isNotEmpty() -> "正在播放《$song》"
+                else -> "正在播放 ${singer} 的歌"
+            }
+        }
+    )
+
+    /** 播放控制。 */
+    private val musicControl = Spec(
+        name = "music_control",
+        description = "音乐控制：暂停、继续、下一首、上一首、停止",
+        modelHint = "用户说「暂停」「继续放」「下一首」「上一首」「停」时用。",
+        params = listOf(
+            Param("action", "string", "动作", required = true,
+                enum = listOf("pause", "play", "next", "prev", "stop"))
+        ),
+        mutating = true,
+        handler = { args, _ ->
+            val act = args.optString("action", "").trim()
+            val key = when (act) {
+                "pause" -> 127
+                "play" -> 126
+                "next" -> 87
+                "prev" -> 88
+                "stop" -> 86
+                else -> return@Spec "error: 不支持的 action「$act」"
+            }
+            sh("input keyevent $key")
+            when (act) {
+                "pause" -> "已暂停"
+                "play" -> "继续播放"
+                "next" -> "下一首"
+                "prev" -> "上一首"
+                "stop" -> "已停止"
+                else -> "已发送按键"
+            }
+        }
+    )
+
+    // ================================================================
+    // 自定义工具包管理    // ================================================================
     // 自定义工具包管理    // ================================================================
     // 自定义工具包管理 —— 让模型自己扩展工具集
     //
