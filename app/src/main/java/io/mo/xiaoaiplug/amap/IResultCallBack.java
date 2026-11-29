@@ -9,13 +9,15 @@ import android.os.RemoteException;
 /**
  * 命令执行结果回调。
  *
- * 服务端在 transact 完成后回调 `onResult(code, json)`。
+ * 服务端在 transact 完成后回调 `onJSONResultCallBack(code, json)`。
+ *
+ * 方法名必须严格一致 —— AIDL 靠 Binder 按名字反射调用，名字不对就静默丢弃。
  */
 public interface IResultCallBack extends IInterface {
 
     String DESCRIPTOR = "com.autonavi.data.service.IResultCallBack";
 
-    void onResult(int code, String json) throws RemoteException;
+    void onJSONResultCallBack(int code, String json) throws RemoteException;
 
     abstract class Stub extends Binder implements IResultCallBack {
 
@@ -44,7 +46,7 @@ public interface IResultCallBack extends IInterface {
                 data.enforceInterface(DESCRIPTOR);
                 int c = data.readInt();
                 String json = data.readString();
-                onResult(c, json);
+                onJSONResultCallBack(c, json);
                 if (reply != null) reply.writeNoException();
                 return true;
             }
