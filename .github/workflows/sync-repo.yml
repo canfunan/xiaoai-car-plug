@@ -1,0 +1,95 @@
+﻿name: Sync to Xposed-Modules-Repo
+
+on:
+  push:
+    branches: [ master ]
+  release:
+    types: [ published ]
+
+permissions:
+  contents: write
+
+jobs:
+  sync-commits:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout source repo
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Force push master to target repo
+        env:
+          SYNC_TOKEN: ${{ secrets.SYNC_TOKEN }}
+        run: |
+          git push "https://x-access-token:${SYNC_TOKEN}@github.com/Xposed-Modules-Repo/io.mo.xiaoaiplug.git" master --force
+
+  sync-release:
+    if: github.event_name == 'release'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout source repo
+        uses: actions/checkout@v4
+        with:
+          ref: master
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Push master to target repo
+        env:
+          SYNC_TOKEN: ${{ secrets.SYNC_TOKEN }}
+        run: |
+          git push "https://x-access-token:${SYNC_TOKEN}@github.com/Xposed-Modules-Repo/io.mo.xiaoaiplug.git" master --force
+
+      - name: Push tags to target repo
+        env:
+          SYNC_TOKEN: ${{ secrets.SYNC_TOKEN }}
+        run: |
+          git push "https://x-access-token:${SYNC_TOKEN}@github.com/Xposed-Modules-Repo/io.mo.xiaoaiplug.git" --tags --force
+
+      - name: Sync release to target repo
+        env:
+          SYNC_TOKEN: ${{ secrets.SYNC_TOKEN }}
+          GH_TOKEN: ${{ secrets.SYNC_TOKEN }}
+        run: |
+          TAG="${{ github.event.release.tag_name }}"
+          NAME="${{ github.event.release.name }}"
+          PRERELEASE="${{ github.event.release.prerelease }}"
+
+          BODY=$(gh api "repos/${{ github.repository }}/releases/tags/${TAG}" --jq '.body' 2>/dev/null || echo "")
+
+          EXISTING_ID=$(gh api "repos/Xposed-Modules-Repo/io.mo.xiaoaiplug/releases/tags/${TAG}" --jq '.id' 2>/dev/null || echo "")
+          if [ -n "$EXISTING_ID" ]; then
+            gh api "repos/Xposed-Modules-Repo/io.mo.xiaoaiplug/releases/${EXISTING_ID}" --method DELETE || true
+            echo "Deleted existing release for ${TAG}"
+          fi
+
+          gh api repos/Xposed-Modules-Repo/io.mo.xiaoaiplug/releases \
+            --method POST \
+            -f tag_name="${TAG}" \
+            -f name="${NAME}" \
+            -f body="${BODY}" \
+            -F prerelease="${PRERELEASE}"
+
+      - name: Download assets from source release
+        env:
+          SYNC_TOKEN: ${{ secrets.SYNC_TOKEN }}
+        run: |
+          TAG="${{ github.event.release.tag_name }}"
+          mkdir -p /tmp/release-assets
+          gh release download "${TAG}" --repo "${{ github.repository }}" --dir /tmp/release-assets --skip-existing
+
+      - name: Upload assets to target release
+        env:
+          SYNC_TOKEN: ${{ secrets.SYNC_TOKEN }}
+          GH_TOKEN: ${{ secrets.SYNC_TOKEN }}
+        run: |
+          TAG="${{ github.event.release.tag_name }}"
+          if [ -d /tmp/release-assets ] && [ "$(ls -A /tmp/release-assets)" ]; then
+            gh release upload "${TAG}" --repo "Xposed-Modules-Repo/io.mo.xiaoaiplug" /tmp/release-assets/* --clobber
+            echo "Assets uploaded successfully"
+          else
+            echo "No assets to upload"
+          fi
