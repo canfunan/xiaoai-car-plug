@@ -46,11 +46,17 @@ jobs:
           fi
           echo "SIGNING_KEYSTORE_FILE=$KS" >> "$GITHUB_ENV"
 
+      - name: Show signing config
+        run: |
+          echo "keystore=$SIGNING_KEYSTORE_FILE"
+          echo "alias=$SIGNING_KEY_ALIAS"
+          test -f "$SIGNING_KEYSTORE_FILE" && echo "keystore 存在"
+          test -n "$SIGNING_KEY_ALIAS" && echo "alias 非空" || { echo "::error::alias 为空"; exit 1; }
+
       - name: Build release APK
-        env:
-          SIGNING_STORE_PASSWORD: ${{ secrets.SIGNING_STORE_PASSWORD }}
-          SIGNING_KEY_ALIAS: ${{ secrets.SIGNING_KEY_ALIAS }}
-          SIGNING_KEY_PASSWORD: ${{ secrets.SIGNING_KEY_PASSWORD }}
+        # 注意：这里不能再写 env: 覆盖 SIGNING_* —— 会把上一步写进 GITHUB_ENV
+        # 的值（自动生成的 debug keystore 口令）冲成空串，导致
+        # "Failed to read key  from store ... password was incorrect"。
         run: |
           chmod +x gradlew
           ./gradlew :app:assembleRelease --stacktrace
