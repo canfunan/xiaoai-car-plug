@@ -28,7 +28,7 @@ import top.yukonga.miuix.kmp.basic.SmallTitle
 import top.yukonga.miuix.kmp.preference.ArrowPreference
 
 /** 配置 tab 的二级页。null 表示停在入口列表。 */
-enum class ConfigRoute { AI, INTERCEPT, SPEAK, TOOLS, MEMORY, MCP }
+enum class ConfigRoute { AI, INTERCEPT, SPEAK, TOOLS, CUSTOM_TOOLS, MEMORY, MCP }
 
 @Composable
 fun ConfigTab(bottomInset: Dp, vm: ConfigViewModel = viewModel()) {
@@ -56,7 +56,13 @@ fun ConfigTab(bottomInset: Dp, vm: ConfigViewModel = viewModel()) {
             ConfigRoute.AI -> AiEndpointScreen(vm, bottomInset) { route = null }
             ConfigRoute.INTERCEPT -> InterceptScreen(vm, bottomInset) { route = null }
             ConfigRoute.SPEAK -> SpeakScreen(vm, bottomInset) { route = null }
-            ConfigRoute.TOOLS -> ToolsScreen(vm, bottomInset) { route = null }
+            ConfigRoute.TOOLS -> ToolsScreen(vm, bottomInset, onBack = { route = null },
+                onOpenCustom = { route = ConfigRoute.CUSTOM_TOOLS })
+            ConfigRoute.CUSTOM_TOOLS -> CustomToolsScreen(
+                bottomInset = bottomInset,
+                onBack = { route = null },
+                context = androidx.compose.ui.platform.LocalContext.current,
+            )
             ConfigRoute.MEMORY -> MemoryScreen(vm, bottomInset, onBack = { route = null })
             ConfigRoute.MCP -> McpScreen(vm, bottomInset) { route = null }
         }

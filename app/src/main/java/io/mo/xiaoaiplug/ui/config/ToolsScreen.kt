@@ -1,6 +1,7 @@
 package io.mo.xiaoaiplug.ui.config
 
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
@@ -25,7 +26,12 @@ import top.yukonga.miuix.kmp.preference.WindowDropdownPreference
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 
 @Composable
-fun ToolsScreen(vm: ConfigViewModel, bottomInset: Dp, onBack: () -> Unit) {
+fun ToolsScreen(
+    vm: ConfigViewModel,
+    bottomInset: Dp,
+    onBack: () -> Unit,
+    onOpenCustom: () -> Unit = {},
+) {
     val config by vm.config.collectAsStateWithLifecycle()
     var keyword by remember { mutableStateOf("") }
 
@@ -166,6 +172,24 @@ fun ToolsScreen(vm: ConfigViewModel, bottomInset: Dp, onBack: () -> Unit) {
                             summary = spec.description
                         )
                     }
+                }
+            }
+        }
+
+        item { SmallTitle("扩展") }
+        item {
+            Card(Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        "自定义工具",
+                        style = MiuixTheme.textStyles.body1
+                    )
+                    Text(
+                        "不重新编译就能加工具。模型也能自己加 —— 说「加一个工具能查XX」即可。",
+                        style = MiuixTheme.textStyles.footnote1,
+                        color = MiuixTheme.colorScheme.onSurfaceVariantSummary
+                    )
+                    TextButton(text = "管理自定义工具", onClick = onOpenCustom)
                 }
             }
         }
