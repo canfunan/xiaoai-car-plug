@@ -36,3 +36,8 @@
 # 这几个类被 Tools 的 handler 闭包引用，R8 会内联/混淆。
 # 混淆后功能仍正常，但崩溃栈和日志里的类名会变成 a.b.c，排查困难，所以保留。
 -keep class io.mo.xiaoaiplug.toolpack.** { *; }
+
+# ---- 高德语音 AIDL ----
+# 描述符字符串写死在代码里，但 Stub 类名被混淆后 queryLocalInterface 会失败，
+# 而且 Binder 通信依赖类结构稳定，必须整体保留。
+-keep class io.mo.xiaoaiplug.amap.** { *; }

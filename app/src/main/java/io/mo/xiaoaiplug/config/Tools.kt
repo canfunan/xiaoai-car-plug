@@ -94,6 +94,7 @@ object Tools {
             currentTime, recentNotifications, clipboard, getLocation, weather,
             readSmsCode, getScreenContent, uiObserve, uiAct, getLogcat, appStateControl,
             appComponents, appIntentFilters, intentResolve, appPermissions, appApkPath,
+            naviSearch, naviSelect,
             toolList, toolAdd, toolTest, toolRemove,
             saveMemory
         )
@@ -2447,6 +2448,126 @@ object Tools {
      * 常常正好是小爱自己接管的轮次 —— 标成 mutating 的话恰恰在最该记的时候记不下来。
      */
     // ================================================================
+    // 高德语音服务 —— 搜索候选 + 选择第几个
+    //
+    // 为什么需要这一组：URI 只能「打开界面」，拿不到候选列表。
+    // 要像小爱那样「念出几个选项让用户选」，必须走高德的 AIDL
+    // （com.autonavi.minimap / AmapService，协议从 Jovi 语音内嵌 SDK 还原）。
+    //
+    // 手机版查数据 → 车机版导航：车机版没有这个服务，但手机版有。
+    // ================================================================
+
+    /** 上一次搜索的候选，供 navi_select 使用。 */
+    private data class NavCandidates(
+        val keyword: String,
+        val names: List<String>,
+        val at: Long,
+    )
+
+    @Volatile
+    private var navCandidates: NavCandidates? = null
+
+    private const val NAV_CANDIDATE_TTL_MS = 60_000L
+
+    private val naviSearch = Spec(
+        name = "navi_search",
+        description = "搜索目的地并列出候选（不直接导航）",
+        modelHint = "用户说「导航到X」但X可能有多个地点时用。" +
+                "返回候选列表后，把选项念给用户，等他选定再用 navi_select。" +
+                "只有唯一候选时才可以直接 navi_go。",
+        params = listOf(
+            Param("keyword", "string", "要搜的地点，如 天安门", required = true)
+        ),
+        handler = { args, ctx ->
+            if (ctx == null) return@Spec "error: no context"
+            val kw = args.optString("keyword", "").trim()
+            if (kw.isEmpty()) return@Spec "error: 缺少 keyword"
+
+            if (!io.mo.xiaoaiplug.amap.AmapVoiceClient.isInstalled(ctx)) {
+                return@Spec "高德手机版（com.autonavi.minimap）未安装，无法搜索候选。" +
+                        "可以改用 navi_go 直接按坐标导航。"
+            }
+
+            val resp = io.mo.xiaoaiplug.amap.AmapVoiceClient.send(
+                ctx,
+                io.mo.xiaoaiplug.amap.AmapCommands.SEARCH_POI_INFO,
+                io.mo.xiaoaiplug.amap.AmapCommands.searchPoi(kw),
+            ) ?: return@Spec "搜索失败：高德服务无响应（可能需要在手机上打开一次高德授权）"
+
+            // 服务端返回结构未公开，尽量兼容几种常见形态
+            val names = ArrayList<String>()
+            runCatching {
+                val arr = resp.optJSONArray("poiList")
+                    ?: resp.optJSONArray("pois")
+                    ?: resp.optJSONArray("data")
+                if (arr != null) {
+                    for (i in 0 until arr.length()) {
+                        val o = arr.optJSONObject(i) ?: continue
+                        val n = o.optString("poiName", o.optString("name", "")).trim()
+                        if (n.isNotEmpty()) names.add(n)
+                    }
+                }
+            }
+
+            if (names.isEmpty()) {
+                return@Spec "搜索「$kw」没有返回候选。服务端原始响应：\n" +
+                        resp.toString().take(1500)
+            }
+
+            navCandidates = NavCandidates(kw, names, System.currentTimeMillis())
+
+            buildString {
+                append("搜索「").append(kw).append("」找到 ").append(names.size).append(" 个结果:\n")
+                names.forEachIndexed { i, n -> append("  ").append(i + 1).append(". ").append(n).append('\n') }
+                append("\n请把选项念给用户，等他选定后调用 navi_select(index=N)。")
+            }
+        }
+    )
+
+    private val naviSelect = Spec(
+        name = "navi_select",
+        description = "从上次搜索结果里选中第 N 个并发起导航",
+        modelHint = "用户说「第2个」「第二个」「就这个」时用。index 从 1 开始。" +
+                "必须先调用过 navi_search。",
+        params = listOf(
+            Param("index", "integer", "候选序号，从 1 开始", required = true)
+        ),
+        mutating = true,
+        handler = { args, ctx ->
+            if (ctx == null) return@Spec "error: no context"
+            val idx = args.optInt("index", 0)
+            if (idx <= 0) return@Spec "error: index 必须从 1 开始"
+
+            val c = navCandidates
+                ?: return@Spec "还没有搜索结果。先用 navi_search 搜一下。"
+            if (System.currentTimeMillis() - c.at > NAV_CANDIDATE_TTL_MS) {
+                navCandidates = null
+                return@Spec "候选已过期（超过 60 秒），请重新说一次目的地。"
+            }
+            if (idx > c.names.size) {
+                return@Spec "只有 ${c.names.size} 个候选，没有第 $idx 个"
+            }
+
+            val resp = io.mo.xiaoaiplug.amap.AmapVoiceClient.send(
+                ctx,
+                io.mo.xiaoaiplug.amap.AmapCommands.SELECT_POI,
+                io.mo.xiaoaiplug.amap.AmapCommands.selectPoi(
+                    io.mo.xiaoaiplug.amap.AmapCommands.POI_TYPE_END, idx),
+            )
+
+            if (resp == null) {
+                return@Spec "选中失败：高德服务无响应"
+            }
+
+            val picked = c.names[idx - 1]
+            navCandidates = null
+            "已选中「$picked」（第 $idx 个），正在发起导航。\n" +
+                    "服务端响应：${resp.toString().take(800)}"
+        }
+    )
+
+    // ================================================================
+    // 自定义工具包管理    // ================================================================
     // 自定义工具包管理 —— 让模型自己扩展工具集
     //
     // 闭环：app_intent_filters 查清目标 App 支持什么 → tool_add 写工具
