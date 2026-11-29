@@ -1368,24 +1368,31 @@ object Tools {
     /**
      * 导航到目的地。
      *
-     * 实测结论(都在这台车机上验证过):
-     * - 高德**车机版** `com.autonavi.amapauto` 只认 `androidauto://` 这个 scheme,
-     *   `androidamap://` 在它上面 resolve 失败、直接不响应。
-     * - `androidauto://navi` 只负责**打开地图并定位**,真正的算路要走 JSON Protocol
-     *   (绑定 `JsonProtocolService` 发 request),这里不做 —— 因为算路需要目的地经纬度,
-     *   而地名转坐标得依赖地理编码,一轮工具调用拿不到,交给导航 App 自己搜更可靠。
-     * - 所以这个工具的话术是「已在地图上搜索 X」,不是「已开始导航到 X」。不许承诺过头。
+     * ## 实测结论（2026-11-29，这台车机，高德车机版 9.5.0.600013）
+     *
+     * 高德车机版只认 `androidauto://` 这个 scheme（`androidamap://` 直接 resolve 失败）。
+     * 但**光有 poiname 不会算路**，必须同时给 `lat` + `lon`：
+     *
+     * | URI | 结果 |
+     * | --- | --- |
+     * | `androidauto://navi?poiname=天安门` | ❌ 只打开 MainMapActivity，不算路 |
+     * | `androidauto://navi?poiname=天安门&lat=..&lon=..` | ✅ 真的进导航 |
+     * | `androidauto://keywordNavi?keyword=天安门` | ❌ 只打开主界面 |
+     * | `androidauto://route?poiname=..&lat=..&lon=..` | ❌ 只打开主界面 |
+     *
+     * 所以关键是**地名必须转成经纬度**再拼进 URI。地理编码用系统 Geocoder，
+     * 拿不到坐标时才降级成「只搜索、不算路」，并且话术如实说明。
      */
     private val navigateTo = Spec(
         name = "navigate_to",
-        description = "发起导航到指定目的地",
+        description = "导航到指定目的地",
         modelHint = "用户说「导航到X」「带我去X」「怎么去X」「去X」时用。" +
-                "只传地名,不要自己编经纬度 —— 工具内部会做地理编码。" +
-                "走的是高德车机版官方 JSON Protocol(protocolId 10076),是真算路,不是只打开地图。",
+                "只传地名即可，工具内部会地理编码成经纬度再发起算路。" +
+                "如果用户自己报了坐标，可以填 lat/lon 跳过编码。",
         params = listOf(
-            Param("destination", "string", "目的地名称,如「天安门」「北京南站」", required = true),
-            Param("lat", "string", "目的地纬度,如 39.9087;已知坐标时传,可跳过地理编码"),
-            Param("lon", "string", "目的地经度,如 116.3975")
+            Param("destination", "string", "目的地名称，如「天安门」「北京南站」", required = true),
+            Param("lat", "string", "目的地纬度，如 39.9087（可选，留空则自动编码）"),
+            Param("lon", "string", "目的地经度，如 116.3975（可选）")
         ),
         mutating = true,
         handler = { args, ctx ->
@@ -1393,49 +1400,65 @@ object Tools {
             if (dest.isEmpty()) return@Spec "error: 缺少目的地"
             if (ctx == null) return@Spec "error: 无上下文"
 
-            // 1) 拿到目的地坐标：优先用参数，否则地理编码
             var lat = args.optString("lat", "").trim().toDoubleOrNull() ?: 0.0
             var lon = args.optString("lon", "").trim().toDoubleOrNull() ?: 0.0
 
+            // 地名 → 坐标。没有坐标就发不出真导航，这是实测硬要求。
             if (lat == 0.0 || lon == 0.0) {
                 val geo = geocode(ctx, dest)
                 if (geo == null) {
-                    // 地理编码失败，退回到「打开地图搜索」
                     return@Spec openMapSearch(ctx, dest)
                 }
                 lat = geo.first
                 lon = geo.second
             }
 
-            // 2) 走 AIDL 算路
-            val ok = runCatching {
-                io.mo.xiaoaiplug.car.AmapProtocolClient.routePlan(
-                    ctx = ctx,
-                    destLat = lat,
-                    destLon = lon,
-                    destName = dest,
-                )
-            }.getOrElse {
-                Log.w("XiaoAiProbe", "routePlan 异常: ${it.message}", it)
-                false
-            }
+            // 按优先级试各导航 App，都带上坐标
+            val enc = Uri.encode(dest)
+            val candidates = listOf(
+                Triple("com.autonavi.amapauto",
+                    "androidauto://navi?sourceApplication=xiaoaiplug&poiname=$enc&lat=$lat&lon=$lon&dev=0",
+                    "高德车机版"),
+                Triple("com.autonavi.minimap",
+                    "androidamap://navi?sourceApplication=xiaoaiplug&poiname=$enc&lat=$lat&lon=$lon&dev=0&style=2",
+                    "高德"),
+                Triple("com.baidu.BaiduMap",
+                    "baidumap://map/direction?destination=$lat,$lon&destName=$enc&mode=driving&src=android.xiaoaiplug",
+                    "百度地图"),
+                Triple("com.tencent.map",
+                    "qqmap://map/routeplan?type=drive&tocoord=$lat,$lon&to=$enc&referer=xiaoaiplug",
+                    "腾讯地图")
+            )
 
-            if (ok) {
-                "正在导航到「$dest」"
-            } else {
-                // 3) AIDL 失败，退回到 URI 搜索（至少把地图打开）
-                openMapSearch(ctx, dest)
+            for ((pkg, uri, label) in candidates) {
+                val installed = runCatching {
+                    ctx.packageManager.getPackageInfo(pkg, 0); true
+                }.getOrDefault(false)
+                if (!installed) continue
+
+                val ok = runCatching {
+                    ctx.startActivity(
+                        android.content.Intent(android.content.Intent.ACTION_VIEW, Uri.parse(uri))
+                            .setPackage(pkg)
+                            .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+                    )
+                    true
+                }.getOrElse {
+                    Log.w("XiaoAiProbe", "导航 Intent 失败: $uri (${it.message})")
+                    false
+                }
+
+                if (ok) return@Spec "正在导航到「$dest」"
             }
+            "没有找到可用的导航应用"
         }
     )
 
     /**
-     * 地名 → 坐标。用系统 Geocoder，不依赖任何第三方 SDK。
-     * 拿不到就返回 null，由调用方降级。
+     * 地名 → 坐标。系统 Geocoder，5 秒超时，失败返回 null。
+     * Geocoder 是同步网络调用，必须丢到别的线程，否则会卡住工具线程。
      */
     private fun geocode(ctx: Context, name: String): Pair<Double, Double>? {
-        // Geocoder 是同步网络调用，可能卡好几秒。放到单线程池里跑并设 5 秒超时，
-        // 避免拖住工具线程导致整轮对话超时。
         val ref = AtomicReference<Pair<Double, Double>?>(null)
         val latch = CountDownLatch(1)
         val t = Thread {
@@ -1458,8 +1481,8 @@ object Tools {
     }
 
     /**
-     * 降级路径：只打开地图并搜索关键词。
-     * 明确是「搜索」不是「导航」，话术不许承诺过头。
+     * 降级：没有坐标时只能打开地图搜索。
+     * 话术明确说是「搜索」，不承诺已经算路。
      */
     private fun openMapSearch(ctx: Context, dest: String): String {
         val enc = Uri.encode(dest)
@@ -1486,7 +1509,7 @@ object Tools {
                 )
                 true
             }.getOrElse { false }
-            if (ok) return "已在$label 搜索「$dest」（未能自动算路，请手动点选）"
+            if (ok) return "已在$label 搜索「$dest」（未拿到坐标，请手动点选目的地）"
         }
         return "没有找到可用的导航应用"
     }
