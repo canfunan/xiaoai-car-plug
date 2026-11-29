@@ -1378,51 +1378,118 @@ object Tools {
      */
     private val navigateTo = Spec(
         name = "navigate_to",
-        description = "在地图/导航应用里搜索并定位目的地",
+        description = "发起导航到指定目的地",
         modelHint = "用户说「导航到X」「带我去X」「怎么去X」「去X」时用。" +
-                "只传地名,不要自己编经纬度。" +
-                "返回的是「已搜索」而非「已开始导航」—— 算路交给导航 App,不要向用户保证已经出发。",
+                "只传地名,不要自己编经纬度 —— 工具内部会做地理编码。" +
+                "走的是高德车机版官方 JSON Protocol(protocolId 10076),是真算路,不是只打开地图。",
         params = listOf(
-            Param("destination", "string", "目的地名称,如「天安门」「北京南站」", required = true)
+            Param("destination", "string", "目的地名称,如「天安门」「北京南站」", required = true),
+            Param("lat", "string", "目的地纬度,如 39.9087;已知坐标时传,可跳过地理编码"),
+            Param("lon", "string", "目的地经度,如 116.3975")
         ),
         mutating = true,
         handler = { args, ctx ->
             val dest = args.optString("destination", "").trim()
             if (dest.isEmpty()) return@Spec "error: 缺少目的地"
+            if (ctx == null) return@Spec "error: 无上下文"
 
-            val enc = Uri.encode(dest)
+            // 1) 拿到目的地坐标：优先用参数，否则地理编码
+            var lat = args.optString("lat", "").trim().toDoubleOrNull() ?: 0.0
+            var lon = args.optString("lon", "").trim().toDoubleOrNull() ?: 0.0
 
-            // 按优先级试:高德车机版 → 高德手机版 → 百度 → 腾讯
-            val candidates = listOf(
-                Triple("com.autonavi.amapauto",
-                    "androidauto://navi?sourceApplication=xiaoaiplug&poiname=$enc&dev=0", "高德车机版"),
-                Triple("com.autonavi.minimap",
-                    "androidamap://viewMap?sourceApplication=xiaoaiplug&poiname=$enc&dev=0", "高德"),
-                Triple("com.baidu.BaiduMap",
-                    "baidumap://map/geocoder?address=$enc&src=android.xiaoaiplug", "百度地图"),
-                Triple("com.tencent.map",
-                    "qqmap://map/search?keyword=$enc&referer=xiaoaiplug", "腾讯地图")
-            )
-
-            for ((pkg, uri, label) in candidates) {
-                val installed = runCatching {
-                    ctx?.packageManager?.getPackageInfo(pkg, 0); true
-                }.getOrDefault(false)
-                if (!installed) continue
-
-                val ok = runCatching {
-                    val i = android.content.Intent(android.content.Intent.ACTION_VIEW, Uri.parse(uri))
-                        .setPackage(pkg)
-                        .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
-                    ctx?.startActivity(i)
-                    true
-                }.getOrElse { false }
-
-                if (ok) return@Spec "已在$label 搜索「$dest」"
+            if (lat == 0.0 || lon == 0.0) {
+                val geo = geocode(ctx, dest)
+                if (geo == null) {
+                    // 地理编码失败，退回到「打开地图搜索」
+                    return@Spec openMapSearch(ctx, dest)
+                }
+                lat = geo.first
+                lon = geo.second
             }
-            "没有找到可用的导航应用"
+
+            // 2) 走 AIDL 算路
+            val ok = runCatching {
+                io.mo.xiaoaiplug.car.AmapProtocolClient.routePlan(
+                    ctx = ctx,
+                    destLat = lat,
+                    destLon = lon,
+                    destName = dest,
+                )
+            }.getOrElse {
+                Log.w("XiaoAiProbe", "routePlan 异常: ${it.message}", it)
+                false
+            }
+
+            if (ok) {
+                "正在导航到「$dest」"
+            } else {
+                // 3) AIDL 失败，退回到 URI 搜索（至少把地图打开）
+                openMapSearch(ctx, dest)
+            }
         }
     )
+
+    /**
+     * 地名 → 坐标。用系统 Geocoder，不依赖任何第三方 SDK。
+     * 拿不到就返回 null，由调用方降级。
+     */
+    private fun geocode(ctx: Context, name: String): Pair<Double, Double>? {
+        // Geocoder 是同步网络调用，可能卡好几秒。放到单线程池里跑并设 5 秒超时，
+        // 避免拖住工具线程导致整轮对话超时。
+        val ref = AtomicReference<Pair<Double, Double>?>(null)
+        val latch = CountDownLatch(1)
+        val t = Thread {
+            runCatching {
+                if (!android.location.Geocoder.isPresent()) return@runCatching
+                val gc = android.location.Geocoder(ctx, Locale.CHINA)
+                @Suppress("DEPRECATION")
+                val list = gc.getFromLocationName(name, 1)
+                list?.firstOrNull()?.let { ref.set(it.latitude to it.longitude) }
+            }.onFailure { Log.w("XiaoAiProbe", "geocode 失败: ${it.message}") }
+            latch.countDown()
+        }
+        t.isDaemon = true
+        t.start()
+        if (!latch.await(5, TimeUnit.SECONDS)) {
+            Log.w("XiaoAiProbe", "geocode 超时: $name")
+            return null
+        }
+        return ref.get()
+    }
+
+    /**
+     * 降级路径：只打开地图并搜索关键词。
+     * 明确是「搜索」不是「导航」，话术不许承诺过头。
+     */
+    private fun openMapSearch(ctx: Context, dest: String): String {
+        val enc = Uri.encode(dest)
+        val candidates = listOf(
+            Triple("com.autonavi.amapauto",
+                "androidauto://keywordNavi?keyword=$enc&sourceApplication=xiaoaiplug", "高德车机版"),
+            Triple("com.autonavi.minimap",
+                "androidamap://viewMap?sourceApplication=xiaoaiplug&poiname=$enc&dev=0", "高德"),
+            Triple("com.baidu.BaiduMap",
+                "baidumap://map/geocoder?address=$enc&src=android.xiaoaiplug", "百度地图"),
+            Triple("com.tencent.map",
+                "qqmap://map/search?keyword=$enc&referer=xiaoaiplug", "腾讯地图")
+        )
+        for ((pkg, uri, label) in candidates) {
+            val installed = runCatching {
+                ctx.packageManager.getPackageInfo(pkg, 0); true
+            }.getOrDefault(false)
+            if (!installed) continue
+            val ok = runCatching {
+                ctx.startActivity(
+                    android.content.Intent(android.content.Intent.ACTION_VIEW, Uri.parse(uri))
+                        .setPackage(pkg)
+                        .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+                )
+                true
+            }.getOrElse { false }
+            if (ok) return "已在$label 搜索「$dest」（未能自动算路，请手动点选）"
+        }
+        return "没有找到可用的导航应用"
+    }
 
     // ---------------------------------------------------------------- 音乐点播
 
