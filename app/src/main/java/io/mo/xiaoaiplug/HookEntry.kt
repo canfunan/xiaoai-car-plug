@@ -2201,8 +2201,14 @@ class HookEntry : IXposedHookLoadPackage {
 
     private fun readHookConfig(ctx: Context?): AiConfig? {
         val config = ctx?.let { ConfigClient.readOrNull(it) }
-        if (config != null) lastConfig = config
-        else Log.w(TAG, "config provider unavailable; reuse last successful configuration")
+        if (config != null) {
+            lastConfig = config
+            // 排查"改了配置不生效"时看这行:确认 hook 侧真正读到的跳过规则是什么
+            Log.i(TAG, "config loaded: skipEnabled=${config.skipTakeoverEnabled} " +
+                    "skipPattern=[${config.skipTakeoverPattern}]")
+        } else {
+            Log.w(TAG, "config provider unavailable; reuse last successful configuration")
+        }
         return config ?: lastConfig
     }
 
