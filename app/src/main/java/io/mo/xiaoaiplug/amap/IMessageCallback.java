@@ -9,13 +9,13 @@ import android.os.RemoteException;
 /**
  * 主动消息回调 —— 导航状态变化时服务端主动推。
  *
- * 结构同 IResultCallBack，只是方法名不同（onMessage）。
+ * 方法签名：onMessageCallback(String) —— 只有一个 String，不是 (int, String)。
  */
 public interface IMessageCallback extends IInterface {
 
     String DESCRIPTOR = "com.autonavi.data.service.IMessageCallback";
 
-    void onMessage(int code, String json) throws RemoteException;
+    void onMessageCallback(String json) throws RemoteException;
 
     abstract class Stub extends Binder implements IMessageCallback {
 
@@ -42,9 +42,9 @@ public interface IMessageCallback extends IInterface {
             }
             if (code == 1) {
                 data.enforceInterface(DESCRIPTOR);
-                int c = data.readInt();
+                // 只有一个 String 参数（从 Jovi SDK 的 IMessageCallback 确认）
                 String json = data.readString();
-                onMessage(c, json);
+                onMessageCallback(json);
                 if (reply != null) reply.writeNoException();
                 return true;
             }
