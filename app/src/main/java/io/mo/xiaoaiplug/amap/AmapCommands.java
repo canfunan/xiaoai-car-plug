@@ -1,5 +1,6 @@
 package io.mo.xiaoaiplug.amap;
 
+import org.json.JSONException;
 import org.json.JSONObject;
 
 /**
@@ -9,6 +10,9 @@ import org.json.JSONObject;
  * `@JsonFieldAnnotation(jsonFieldKey=...)` 填。
  *
  * 全部信息来自 Jovi 语音 14.8.9.15 内嵌 SDK 的反编译结果。
+ *
+ * 注：`JSONObject.put()` 在 Android 上声明抛 JSONException（受检），
+ * 每个方法都要 try/catch —— 用 {@link #json()} 内部消化掉，保持调用侧干净。
  */
 public final class AmapCommands {
 
@@ -39,16 +43,11 @@ public final class AmapCommands {
     public static final int POI_TYPE_END = 2;
     public static final int POI_TYPE_OTHER = 3;
 
-    /**
-     * 搜索 POI。
-     *
-     * 对应 VoiceQueryModel：`@JsonField("keyword") String keyword`
-     */
+    /** 搜索 POI。对应 VoiceQueryModel 的 keyword 字段。 */
     public static JSONObject searchPoi(String keyword) {
         return json().put("keyword", keyword);
     }
 
-    /** 搜索结果翻页。 */
     public static JSONObject searchTurnPage(int page) {
         return json().put("page", page);
     }
@@ -56,10 +55,7 @@ public final class AmapCommands {
     /**
      * 选中第 N 个候选。
      *
-     * 对应 PoiSelector：
-     *   type      —— 0=起点 1=途经 2=终点 3=其他
-     *   index     —— 从 1 开始的序号
-     *   loopIndex —— 循环索引，一般 0
+     * 对应 PoiSelector：type（0起/1途/2终/3其他）、index（从 1 开始）、loopIndex。
      */
     public static JSONObject selectPoi(int type, int index, int loopIndex) {
         return json()
@@ -68,54 +64,71 @@ public final class AmapCommands {
                 .put("loopIndex", loopIndex);
     }
 
-    /** 发起算路（选中 POI 之后调）。 */
     public static JSONObject requestRoute(int requestMode, String params) {
         JSONObject o = json().put("requestMode", requestMode);
         if (params != null && !params.isEmpty()) o.put("params", params);
         return o;
     }
 
-    /** 退出导航。 */
-    public static JSONObject exitNavi() {
-        return json();
-    }
+    public static JSONObject exitNavi() { return json(); }
 
-    /** 导航状态查询。 */
-    public static JSONObject getNaviStatus() {
-        return json();
-    }
+    public static JSONObject getNaviStatus() { return json(); }
 
-    /** 当前位置。 */
-    public static JSONObject getCurrentLocation() {
-        return json();
-    }
+    public static JSONObject getCurrentLocation() { return json(); }
 
-    /** 静音开关。 */
     public static JSONObject mute(boolean on) {
         return json().put("mute", on ? 1 : 0);
     }
 
-    /** 调音量。 */
     public static JSONObject adjustVolume(int delta) {
         return json().put("volume", delta);
     }
 
-    /** 预览地图开关。 */
     public static JSONObject previewMap(boolean on) {
         return json().put("preview", on ? 1 : 0);
     }
 
-    /** 路况开关。 */
     public static JSONObject setTraffic(boolean on) {
         return json().put("traffic", on ? 1 : 0);
     }
 
-    /** 空参数（无参命令用）。 */
-    public static JSONObject empty() {
-        return json();
-    }
+    public static JSONObject empty() { return json(); }
 
-    private static JSONObject json() {
-        return new JSONObject();
+    // ---------------- 内部 ----------------
+
+    /**
+     * 建一个可链式 put 的 JSONObject。
+     *
+     * 返回的是子类，把 put 的受检异常吞掉 —— Android 的 JSONObject.put 只会因为
+     * key 为 null 或值类型不支持而抛，这里 key 全是字面量、值全是基本类型，
+     * 实际不会发生。
+     */
+    private static SafeJson json() { return new SafeJson(); }
+
+    static final class SafeJson extends JSONObject {
+        @Override
+        public JSONObject put(String name, boolean value) {
+            try { return super.put(name, value); } catch (JSONException e) { return this; }
+        }
+
+        @Override
+        public JSONObject put(String name, double value) {
+            try { return super.put(name, value); } catch (JSONException e) { return this; }
+        }
+
+        @Override
+        public JSONObject put(String name, int value) {
+            try { return super.put(name, value); } catch (JSONException e) { return this; }
+        }
+
+        @Override
+        public JSONObject put(String name, long value) {
+            try { return super.put(name, value); } catch (JSONException e) { return this; }
+        }
+
+        @Override
+        public JSONObject put(String name, Object value) {
+            try { return super.put(name, value); } catch (JSONException e) { return this; }
+        }
     }
 }
