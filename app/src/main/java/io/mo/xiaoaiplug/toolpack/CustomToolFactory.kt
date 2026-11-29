@@ -84,10 +84,10 @@ object CustomToolFactory {
             val want = action.successWhen
             val ok = if (want == null) result.exit == 0 else result.exit == want
             return if (ok) {
-                TemplateRenderer.render(action.successText, args).text
+                TemplateRenderer.render(action.successText, args, mode = TemplateRenderer.Mode.PLAIN).text
             } else {
                 val fail = action.failText.ifEmpty { "执行失败（退出码 ${result.exit}）" }
-                TemplateRenderer.render(fail, args).text
+                TemplateRenderer.render(fail, args, mode = TemplateRenderer.Mode.PLAIN).text
             }
         }
 
@@ -126,7 +126,7 @@ object CustomToolFactory {
             val stream = if (code in 200..299) conn.inputStream else conn.errorStream
             val text = stream?.bufferedReader()?.use { it.readText() } ?: ""
             if (action.successText.isNotEmpty() && code in 200..299) {
-                TemplateRenderer.render(action.successText, args).text
+                TemplateRenderer.render(action.successText, args, mode = TemplateRenderer.Mode.PLAIN).text
             } else {
                 "HTTP $code\n${text.take(4000)}"
             }

@@ -205,7 +205,21 @@ object Tools {
                 mcpSpecs.add(mcpToolToSpec(tool, server))
             }
         }
-        return builtIn + mcpSpecs + customSpecs(ctx)
+        // 自定义工具的启用规则和内置工具**不同**：
+        //
+        // 内置工具：csv 为空 = 全开；否则只保留显式列出的。
+        // 自定义工具：**默认全开**。因为 csv 是历史存档，用户新加的工具
+        //   不可能出现在里面 —— 若沿用同一套规则，就会出现「加了工具但不生效」
+        //   的怪现象。要单独关掉某个自定义工具，在 csv 里写 "!custom_xxx"。
+        val custom = customSpecs(ctx)
+        val disabled = csv.split(',', ' ', '\n')
+            .map { it.trim() }
+            .filter { it.startsWith("!") }
+            .map { it.substring(1) }
+            .toSet()
+        val customs = if (csv.trim() == NONE) emptyList()
+        else custom.filterNot { it.name in disabled }
+        return builtIn + mcpSpecs + customs
     }
 
     /**

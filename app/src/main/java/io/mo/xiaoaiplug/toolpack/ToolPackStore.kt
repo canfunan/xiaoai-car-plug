@@ -27,7 +27,8 @@ object ToolPackStore {
 
     private const val TAG = "ToolPack"
     private const val PREFS = "xiaoai_toolpack"
-    private const val KEY_JSON = "pack_json"
+    /** 必须和 ConfigKeys.TOOLPACK_JSON 一致 —— 跨进程走 provider 时按这个 key 取。 */
+    private const val KEY_JSON = "toolpack_json"
 
     /** provider 的 authority，和 ConfigProvider 保持一致。 */
     private const val AUTHORITY = "io.mo.xiaoaiplug.config"

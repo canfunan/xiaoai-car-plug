@@ -21,7 +21,12 @@ object TemplateRenderer {
     fun shellQuote(s: String): String = "'" + s.replace("'", "'\\''") + "'"
 
     /** 参数注入方式：shell 场景要引号，URL 场景要百分号编码。 */
-    enum class Mode { SHELL, URL }
+    /**
+     * SHELL: 单引号包裹（命令参数用）
+     * URL:   百分号编码（URL 参数用）
+     * PLAIN: 原样替换（给用户看的话术用，不该带引号）
+     */
+    enum class Mode { SHELL, URL, PLAIN }
 
     /**
      * 渲染模板。
@@ -56,6 +61,7 @@ object TemplateRenderer {
                 if (raw) v else when (mode) {
                     Mode.SHELL -> shellQuote(v)
                     Mode.URL -> java.net.URLEncoder.encode(v, "UTF-8")
+                    Mode.PLAIN -> v
                 }
             }
         }
