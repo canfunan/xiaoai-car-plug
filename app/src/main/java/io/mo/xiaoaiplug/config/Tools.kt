@@ -2721,7 +2721,10 @@ object Tools {
                         // ComponentInfo.intentFilter 只带**第一个** filter —— 高德有 40+
                         // 个 filter 挂在 MainMapActivity 上，用它会只看到一条。
                         // 完整列表只能靠 queryIntentActivities 反查（见下面 collectFilters）。
-                        val filters = listOfNotNull(c.intentFilter)
+                        // 显式标类型：ComponentInfo.intentFilter 在高 compileSdk 下
+                        // 会被推断成 platform type，listOfNotNull 泛型推不出来。
+                        val first: android.content.IntentFilter? = c.intentFilter
+                        val filters: List<android.content.IntentFilter> = listOfNotNull(first)
                         for (f in filters) {
                             val actions = mutableListOf<String>()
                             val cats = mutableListOf<String>()
@@ -2780,13 +2783,13 @@ object Tools {
                         val rs = pm.queryIntentActivities(it2, 0)
                         for (r in rs ?: emptyList()) {
                             if (r.activityInfo.packageName != pkg) continue
-                            val f = r.filter ?: continue
+                            val f: android.content.IntentFilter = r.filter ?: continue
                             val actions = mutableListOf<String>()
                             val cats = mutableListOf<String>()
                             f.actionsIterator()?.forEach { actions.add(it) }
                             f.categoriesIterator()?.forEach { cats.add(it) }
-                            val schemes = (0 until f.countDataSchemes()).mapNotNull { f.getDataScheme(it) }
-                            val hosts = (0 until f.countDataAuthorities()).mapNotNull { f.getDataAuthority(it)?.getHost() }
+                            val schemes: List<String> = (0 until f.countDataSchemes()).mapNotNull { f.getDataScheme(it) }
+                            val hosts: List<String> = (0 until f.countDataAuthorities()).mapNotNull { f.getDataAuthority(it)?.getHost() }
 
                             val line = buildString {
                                 append("A ").append(r.activityInfo.name)
