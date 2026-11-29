@@ -2898,9 +2898,12 @@ object Tools {
                 sb.append("APK: ").append(info.sourceDir).append('\n')
                 sb.append("大小: ").append(String.format(Locale.ROOT, "%.1f", sizeMb)).append(" MB\n")
                 sb.append("系统应用: ").append((info.flags and android.content.pm.ApplicationInfo.FLAG_SYSTEM) != 0).append('\n')
-                if (info.splitSourceDirs?.isNotEmpty() == true) {
-                    sb.append("split APK (").append(info.splitSourceDirs.size).append(" 个):\n")
-                    for (s in info.splitSourceDirs) sb.append("  ").append(s).append('\n')
+                // splitSourceDirs 是可变属性，直接 smart cast 会报
+                // "could be mutated concurrently"，先取到局部变量
+                val splits = info.splitSourceDirs
+                if (splits != null && splits.isNotEmpty()) {
+                    sb.append("split APK (").append(splits.size).append(" 个):\n")
+                    for (sp in splits) sb.append("  ").append(sp).append('\n')
                 }
                 sb.toString()
             }.getOrElse { "error: ${it.message}" }
