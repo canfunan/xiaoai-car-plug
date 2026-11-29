@@ -2588,14 +2588,35 @@ object Tools {
         handler = { args, ctx ->
             if (ctx == null) return@Spec "error: no context"
             val act = args.optString("action", "").trim()
-            val C = io.mo.xiaoaiplug.amap.AmapCommands
-            val (method, params) = when (act) {
-                "exit" -> C.EXIT_NAVI to C.exitNavi()
-                "status" -> C.GET_NAVI_STATUS to C.getNaviStatus()
-                "mute_on" -> C.MUTE to C.mute(true)
-                "mute_off" -> C.MUTE to C.mute(false)
-                "volume_up" -> C.ADJUST_VOLUME to C.adjustVolume(1)
-                "volume_down" -> C.ADJUST_VOLUME to C.adjustVolume(-1)
+            // AmapCommands 是 Java 类，Kotlin 里不能 `val C = AmapCommands` 当表达式用，
+            // 只能写全限定名。
+            val method: String
+            val params: org.json.JSONObject
+            when (act) {
+                "exit" -> {
+                    method = io.mo.xiaoaiplug.amap.AmapCommands.EXIT_NAVI
+                    params = io.mo.xiaoaiplug.amap.AmapCommands.exitNavi()
+                }
+                "status" -> {
+                    method = io.mo.xiaoaiplug.amap.AmapCommands.GET_NAVI_STATUS
+                    params = io.mo.xiaoaiplug.amap.AmapCommands.getNaviStatus()
+                }
+                "mute_on" -> {
+                    method = io.mo.xiaoaiplug.amap.AmapCommands.MUTE
+                    params = io.mo.xiaoaiplug.amap.AmapCommands.mute(true)
+                }
+                "mute_off" -> {
+                    method = io.mo.xiaoaiplug.amap.AmapCommands.MUTE
+                    params = io.mo.xiaoaiplug.amap.AmapCommands.mute(false)
+                }
+                "volume_up" -> {
+                    method = io.mo.xiaoaiplug.amap.AmapCommands.ADJUST_VOLUME
+                    params = io.mo.xiaoaiplug.amap.AmapCommands.adjustVolume(1)
+                }
+                "volume_down" -> {
+                    method = io.mo.xiaoaiplug.amap.AmapCommands.ADJUST_VOLUME
+                    params = io.mo.xiaoaiplug.amap.AmapCommands.adjustVolume(-1)
+                }
                 else -> return@Spec "error: 不支持的 action「$act」"
             }
             val resp = io.mo.xiaoaiplug.amap.AmapVoiceClient.send(ctx, method, params)
